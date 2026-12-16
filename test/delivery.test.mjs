@@ -1,0 +1,270 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { register } from '../plugins/self-edit-context/hooks/register.js';
+
+const prefix = 'mcp__self-edit-context__';
+const edit = `${prefix}edit_context`;
+const endpoint = 'https://api.anthropic.com/v1/messages?beta=true';
+const logs = 'Successful build.\n'.repeat(1000);
+
+function fixture(options) {
+  let owner = 'main-session';
+  const stored = new Map();
+  let readable = true;
+  const reminders = [];
+  let append = async message => { reminders.push(message); return { uuid: `note-${reminders.length}` }; };
+  const tools = [];
+  const handlers = new Map();
+  const messages = [
+    { role: 'user', content: 'Check the build.' },
+    { role: 'assistant', content: [{ type: 'tool_use', id: 't-build', name: 'Bash', input: { command: 'make' } }] },
+    { role: 'user', content: [{ type: 'tool_result', tool_use_id: 't-build', content: logs }] },
+    { role: 'assistant', content: 'Build complete.' },
+    { role: 'user', content: 'Summarize it.' },
+  ];
+  register((event, matcher, callback) => {
+    handlers.set(`${event}:${matcher.tool ?? ''}`, callback ?? matcher);
+  }, options);
+  const $ = {
+    tool: { register: async tool => { tools.push(tool); } },
+    session: { id: async () => owner, messages: async () => messages, append: ({ message }) => append(message) },
+    state: {
+      get: async ({ key }) => {
+        if (!readable) throw new Error('Session state unavailable.');
+        return stored.get(key) ?? { version: 0 };
+      },
+      set: async ({ key }, data, options) => {
+        assert.equal(options.lasts, 'transcript');
+        const version = stored.get(key)?.version ?? 0;
+        if (options.ifVersion !== version) return { isSet: false, version };
+        stored.set(key, { value: structuredClone(data), version: version + 1 });
+        return { isSet: true, version: version + 1 };
+      },
+    },
+  };
+  async function start() {
+    await handlers.get('session.start:')($, {}, async () => ({}));
+    assert.equal(tools.length, 3);
+    assert.ok(tools.every(tool => tool.isDeferred === false));
+  }
+  async function tool(name, args, id = 'tool-test') {
+    assert.ok(!handlers.has(`tool.call:${prefix}${name}`), 'Do not answer tools ahead of Claude Code permission checks.');
+    const answer = await handlers.get(`tool.run:${prefix}${name}`)($, { tool: prefix + name, tool_use_id: id, ...args });
+    return answer.deny ? answer : JSON.parse(answer.result);
+  }
+  function receipt(id, planId) {
+    messages.push(
+      { role: 'assistant', content: [{ type: 'tool_use', name: edit, id, input: { apply: planId } }] },
+      { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, content: 'accepted' }] },
+    );
+  }
+  async function send({ url = endpoint, origin = 'engine', body, headers = {}, method = 'POST' } = {}) {
+    const raw = body ?? JSON.stringify({ model: 'claude', tools: tools.map(({ name }) => ({ name: prefix + name })), messages, stream: true });
+    const original = { url, init: { method, headers, body: raw, compress: 'gzip' } };
+    let sent;
+    const response = { value: { status: 200, isStreaming: true, sendIndex: 1 } };
+    const next = Object.assign(async event => { assert.equal(sent, undefined); sent = event; return response; }, { origin: { plugin: origin } });
+    assert.equal(await handlers.get('http.fetch:')($, original, next), response);
+    return { original, sent };
+  }
+  async function step(usage, { agentId, url } = {}) {
+    const response = { usage };
+    async function* next() {
+      await send({ url });
+      yield 'stream chunk';
+      return response;
+    }
+    const stream = handlers.get('turn.step:')($, { agentId }, next);
+    assert.deepEqual(await stream.next(), { value: 'stream chunk', done: false });
+    const end = await stream.next();
+    assert.equal(end.done, true);
+    assert.equal(end.value, response);
+  }
+  return { start, send, step, tool, receipt, messages, reminders, setAppend: fn => { append = fn; },
+    changeSession: id => { owner = id; }, loseState: () => { readable = false; } };
+}
+
+const fold = { dryRun: true, operations: [{ fold: 'call:t-build', note: 'Build succeeded.' }] };
+
+test('main path from registration and preview to sent body, read-original and undo', async () => {
+  const f = fixture();
+  await f.start();
+  const initial = await f.send();
+  assert.equal(initial.sent, initial.original);
+  const preview = await f.tool('edit_context', fold, 'preview');
+  assert.ok(preview.savedChars > 1000);
+  const unchanged = await f.send();
+  assert.equal(unchanged.sent, unchanged.original);
+  assert.equal((await f.tool('edit_context', { apply: preview.plan }, 'apply1')).active.length, 1);
+  const noReceipt = await f.send();
+  assert.equal(noReceipt.sent, noReceipt.original);
+  f.receipt('apply1', preview.plan);
+  for (const url of [endpoint, 'https://example-resource.services.ai.azure.com/anthropic/v1/messages']) {
+    const { sent, original } = await f.send({ url, headers: { 'x-api-key': '[redacted]', 'Content-Length': '123' } });
+    assert.equal(sent.url, original.url);
+    assert.equal(sent.init.compress, 'gzip');
+    assert.equal(sent.init.headers['x-api-key'], '[redacted]');
+    assert.equal(sent.init.headers['Content-Length'], undefined);
+    assert.match(JSON.parse(sent.init.body).messages[2].content[0].content, /folded call:t-build/);
+    assert.equal(JSON.parse(original.init.body).messages[2].content[0].content, logs);
+  }
+  assert.match((await f.tool('context_outline', {})).transport, /projected/);
+  assert.equal((await f.tool('context_read', { id: 'call:t-build', source: 'original' })).text, logs.slice(0, 4000));
+  const undo = await f.tool('edit_context', { operations: [{ restore: 'all' }], dryRun: true }, 'undo');
+  await f.tool('edit_context', { apply: undo.plan }, 'applyUndo');
+  const restored = await f.send();
+  assert.equal(restored.original, restored.sent);
+});
+
+test('only the current main chat can apply; requests outside the two routes pass through', async () => {
+  const f = fixture();
+  await f.start();
+  for (const tool of ['context_read', 'context_outline', 'edit_context']) {
+    assert.match((await f.tool(tool, { agentId: 'child' })).deny, /main conversation/);
+  }
+  await f.send();
+  const plan = await f.tool('edit_context', fold, 'p');
+  await f.tool('edit_context', { apply: plan.plan }, 'a');
+  f.receipt('a', plan.plan);
+  for (const args of [
+    { url: 'https://api.anthropic.com.example/v1/messages' },
+    { url: 'https://example.services.ai.azure.com/anthropic/v1/messages/count_tokens' },
+    { origin: 'another-plugin' }, { body: '{}' }, { body: 'invalid' }, { body: { base64: 'example' } },
+    { body: JSON.stringify({ tools: [], messages: f.messages }) }, { method: 'GET' },
+  ]) {
+    const other = await f.send(args);
+    assert.equal(other.sent, other.original);
+  }
+  f.changeSession('fork-of-main');
+  const forked = await f.send();
+  assert.equal(forked.sent, forked.original);
+  assert.deepEqual((await f.tool('context_outline', {})).active, []);
+  assert.match((await f.tool('edit_context', { apply: plan.plan })).error, /superseded/);
+});
+
+test('a changed source or missing apply receipt falls back to the original; stale edits can be cleared', async () => {
+  const f = fixture();
+  await f.start();
+  await f.send();
+  const plan = await f.tool('edit_context', fold, 'p2');
+  await f.tool('edit_context', { apply: plan.plan }, 'a2');
+  f.receipt('a2', plan.plan);
+  f.messages[2].content[0].content = 'a different build';
+  const stale = await f.send();
+  assert.equal(stale.sent, stale.original);
+  assert.match((await f.tool('context_outline', {})).warning, /changed/);
+  f.messages.splice(-2);
+  assert.match((await f.tool('context_outline', {})).warning, /receipt absent/);
+  const restore = await f.tool('edit_context', { dryRun: true, operations: [{ restore: 'all' }] }, 'r2');
+  assert.deepEqual((await f.tool('edit_context', { apply: restore.plan })).active, []);
+});
+
+test('previews race safely, superseded plans fail, applying the winning plan is idempotent', async () => {
+  const f = fixture();
+  await f.start();
+  await f.send();
+  const concurrent = await Promise.all(['race1', 'race2'].map(id => f.tool('edit_context', fold, id)));
+  assert.equal(concurrent.filter(reply => reply.plan).length, 1);
+  assert.ok(concurrent.some(reply => reply.error?.includes('concurrent')));
+  const older = concurrent.find(reply => reply.plan).plan;
+  const newer = await f.tool('edit_context', fold, 'newer');
+  assert.match((await f.tool('edit_context', { apply: older })).error, /superseded/);
+  await f.tool('edit_context', { apply: newer.plan }, 'winner');
+  assert.equal((await f.tool('edit_context', { apply: newer.plan }, 'retry')).status, 'already accepted');
+  f.receipt('retry', newer.plan);
+  const { sent } = await f.send();
+  assert.match(JSON.parse(sent.init.body).messages[2].content[0].content, /folded call:t-build/);
+});
+
+test('an unavailable state store passes the original model request through', async () => {
+  const f = fixture();
+  await f.start();
+  f.loseState();
+  const { sent, original } = await f.send();
+  assert.equal(sent, original);
+});
+
+test('a Foundry read folds and restores when Claude promotes its attached reminder to a system row', async () => {
+  const f = fixture();
+  await f.start();
+  await f.send();
+  const reminder = '<system-reminder>Keep the project rules.</system-reminder>';
+  f.messages[1].content[0].caller = { type: 'direct' };
+  // Claude trims the tool's trailing whitespace before attaching a reminder.
+  f.messages[2].content[0].content = `${logs.trimEnd()}\n\n${reminder}`;
+  const plan = await f.tool('edit_context', fold, 'preview');
+  assert.ok(plan.savedChars > 0, JSON.stringify(plan));
+  await f.tool('edit_context', { apply: plan.plan }, 'apply');
+  f.receipt('apply', plan.plan);
+  const folded = '[folded call:t-build] Build succeeded.';
+  assert.equal((await f.tool('context_read', { id: 'call:t-build' })).text, `${folded}\n\n${reminder}`);
+
+  const messages = structuredClone(f.messages);
+  delete messages[1].content[0].caller;
+  messages[2].content[0].content = `${logs.trimEnd()}\t`;
+  messages.splice(3, 0, { role: 'system', content: [{ type: 'text', text: reminder }] });
+  const body = JSON.stringify({ model: 'claude', messages, tools: ['context_read', 'context_outline', 'edit_context'].map(name => ({ name: prefix + name })) });
+  const route = { url: 'https://sample.services.ai.azure.com/anthropic/v1/messages', body };
+  const sent = await f.send(route);
+  const projected = JSON.parse(sent.sent.init.body).messages;
+  assert.deepEqual(projected, messages.map((m, i) => i === 2 ? { ...m, content: [{ ...m.content[0], content: `${folded}\t` }] } : m));
+  assert.equal((await f.tool('context_outline', {})).transport, 'projected');
+  const undo = await f.tool('edit_context', { dryRun: true, operations: [{ restore: 'all' }] }, 'undo');
+  await f.tool('edit_context', { apply: undo.plan }, 'restore');
+  assert.equal((await f.send(route)).sent.init.body, body);
+});
+
+test('at 500,000 input tokens the main loop queues one reminder; crossing again re-arms it', async () => {
+  const f = fixture();
+  await f.start();
+  // These two large requests must not be added together. Neither output nor
+  // the lifetime split of cache writes belongs in the per-request input count.
+  const almost = { input_tokens: 9, cache_creation_input_tokens: 9990, cache_read_input_tokens: 490000,
+    output_tokens: 1000, cache_creation: { ephemeral_5m_input_tokens: 9990 } };
+  await f.step(almost);
+  await f.step(almost);
+  assert.equal(f.reminders.length, 0);
+  const exact = { ...almost, input_tokens: 10 };
+  await Promise.all([f.step(exact), f.step(exact)]);
+  await f.step({ input_tokens: 510000 });
+  assert.equal(f.reminders.length, 1);
+  assert.equal(f.reminders[0].type, 'user');
+  assert.match(f.reminders[0].content[0].text, /500000 input tokens/);
+  await f.step(almost);
+  await f.step(exact);
+  assert.equal(f.reminders.length, 2);
+});
+
+test('threshold excludes child agents, other endpoints and the disabled setting; forks have their own crossing', async () => {
+  const f = fixture({ threshold_tokens: 20000 });
+  await f.start();
+  const usage = { input_tokens: 20244 };
+  await f.step(usage, { agentId: 'child' });
+  await f.step(usage, { url: 'https://example.invalid/v1/messages' });
+  assert.equal(f.reminders.length, 0);
+  await f.step(usage);
+  f.changeSession('fork');
+  await f.step(usage);
+  assert.equal(f.reminders.length, 2);
+  const disabled = fixture({ threshold_tokens: 0 });
+  await disabled.start();
+  await disabled.step({ input_tokens: 1000000 });
+  assert.equal(disabled.reminders.length, 0);
+});
+
+test('a refused or failed reminder can be retried without interrupting the model stream', async () => {
+  const f = fixture();
+  await f.start();
+  let tries = 0;
+  f.setAppend(async () => {
+    tries++;
+    if (tries === 1) return { deny: 'blocked' };
+    if (tries === 2) throw new Error('busy');
+    return { uuid: 'note' };
+  });
+  for (let i = 0; i < 4; i++) await f.step({ input_tokens: 500000 });
+  assert.equal(tries, 3);
+  f.loseState();
+  await f.step({ input_tokens: 600000 });
+  assert.equal(tries, 3);
+});
