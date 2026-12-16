@@ -24,7 +24,9 @@ In a long task, try: **“Checkpoint the finished work now. Keep the decisions a
 
 Claude receives the request on its next normal step. It can defer or skip it. If Claude has not used a context tool, the plugin can remind it **once** when the turn ends or input grows by another 20% of the threshold. It re-arms at 80% of the threshold (400,000 by default). Restoring a large history does not immediately ask Claude to shorten it again. The plugin never starts a turn or calls a second model.
 
-**The history target is a goal, not a cap on the total prompt.** The model also receives its system prompt, tool definitions and other setup. User instructions, system messages, images, unknown content, current work and unverified exchanges can keep history above target. The plugin estimates the budget from the serialized history and works from oldest to newest.
+**The history target is a goal, not a cap on the total prompt.** The model also receives its system prompt, tool definitions and other setup. User instructions, system messages, images, unknown content, current work and unverified exchanges can keep history above target. The plugin works from oldest to newest.
+
+The preview estimates text at about four serialized characters per token. It counts images separately using [Claude's image sizes and 28-pixel tiles](https://platform.claude.com/docs/en/build-with-claude/vision-coordinates), including images in tool results. A larger file with the same pixels does not cost more history. `history.images` in the outline and `checkpoint.images` in the preview show the count, `estimatedTokens` and `fallbackCount`. A URL, file ID or unreadable header reserves the model's maximum image allowance. The plugin never fetches, resizes or removes an image. The provider's actual input count already includes images.
 
 ## Checkpoint and recovery
 

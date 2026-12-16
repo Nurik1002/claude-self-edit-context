@@ -1,5 +1,5 @@
 import { compilePlan, foldLabel, foldTarget, fromOperation, maxEdits, maxOperations, maxRangeNoteChars, validNote } from './edits.js';
-import { chooseHistory, historyIndex } from './history.js';
+import { chooseHistory, historySteps } from './history.js';
 import { checkOutgoing, matchesOutgoing, pairSources } from './outgoing.js';
 import { toolNames } from './schema.js';
 
@@ -66,7 +66,7 @@ function checkpointPlan(view, active, operations, options) {
   if (operations.length !== 1 || !validNote(note, maxRangeNoteChars)) {
     throw new Error(`Use a checkpoint alone with a cumulative summary of 1–${maxRangeNoteChars} characters and no system reminder.`);
   }
-  const local = historyIndex(view, pairSources(view));
+  const local = historySteps(view, pairSources(view));
   const history = chooseHistory(local, targets.history, { note, target });
   if (!history) return { savedChars: 0, status: 'Within the history budget or no verified older steps. Continue without another checkpoint.' };
   const id = `checkpoint:${callId}`;

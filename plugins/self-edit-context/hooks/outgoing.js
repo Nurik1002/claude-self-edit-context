@@ -20,7 +20,7 @@ export function pairSources(view) {
   return folds;
 }
 
-export function outgoingTargets(view) {
+export function outgoingTargets(view, model) {
   const folds = pairSources(view);
   const rows = new Map();
   const rangeRows = new Map();
@@ -31,7 +31,7 @@ export function outgoingTargets(view) {
     if (row.blocks.every(block => block.type === 'tool_use' ? folds.has(`call:${block.id}`)
       : block.type !== 'tool_result' || folds.has(`call:${block.tool_use_id}`))) rangeRows.set(row.id, row.index);
   }
-  return { folds, rows, rangeRows, history: historyIndex(view, folds) };
+  return { folds, rows, rangeRows, history: historyIndex(view, folds, model) };
 }
 
 export function matchesOutgoing(targets, edit) {

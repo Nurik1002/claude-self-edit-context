@@ -46,6 +46,7 @@ function activeView(view, ledger, delivery) {
 async function historyMeter($, request, targetTokens) {
   const reading = { targetTokens, inputTokens: request?.usage?.inputTokens };
   if (!request?.accepted) return reading;
+  reading.images = request.targets?.history.images;
   try {
     // The summary breakdown is local. Never issue token-count requests.
     const usage = await $.session.usage({ breakdown: 'summary' });
@@ -161,7 +162,7 @@ async function send($, event, next, tracker) {
     if (request.unavailable) throw new Error(request.unavailable);
     const { body } = request;
     const view = indexMessages(body.messages);
-    targets = outgoingTargets(view);
+    targets = outgoingTargets(view, body.model);
     if (ledger.receipt && tracker.rejected === ledger.receipt) throw new Error('The provider rejected this edit. Restore or preview a new plan.');
     result = projectRequest(body, view, ledger);
     if (result.body !== undefined) outgoing = withBody(event, result);
