@@ -15,6 +15,12 @@ After the branch is merged, new installs can omit `#feature/reversible-context-e
 
 In a long task, try: **“Fold the finished file reads into a note. Keep the decisions and open questions. If you need an exact line later, read the original.”** You can also ask Claude to undo an edit or restore all edits.
 
+## Automatic self-edit at 500,000 tokens
+
+After a main chat request reaches **500,000 input tokens**, the plugin asks Claude to inspect finished work, preview useful folds, apply them, and continue the task. It counts uncached input, cache reads, and cache writes for that single request. It does not count output tokens or add up earlier requests.
+
+Claude receives the instruction on the next normal model request. If the chat is idle, it waits for your next turn. This is a trigger, not a hard limit. The usual tool permissions apply. The plugin sends one instruction per crossing and re-arms after a request drops below the threshold. To change the threshold, set the plugin's `threshold_tokens` option; `0` turns off automatic edits. Manual edits still work.
+
 ## Tools
 
 | Tool | What Claude can do |
@@ -41,7 +47,7 @@ A **fold** shortens a text-only tool result and keeps its call and ID. A **repla
 
 The design follows Gilad Barnea's MIT-licensed [pi-self-edit-context](https://github.com/giladbarnea/pi-self-edit-context/tree/dbd33a1b4ea9fe2655cf988644589f20278448dc): stable targets, preview before apply, paired tool calls, and reversible edits. Pi can rebuild its own message history. This port uses Claude Code's [mods API](https://code.claude.com/docs/en/plugins/mods/reference) to apply the edits to outbound Messages API requests instead. It does not edit transcript files or call `/compact`.
 
-- User prompts, system instructions, signed thinking, images, PDFs, and unknown block types are not edit targets. There is no `dropThinking` operation. Only the main conversation gets the three tools.
+- User prompts, system instructions, signed thinking, images, PDFs, and unknown block types are not edit targets. If Claude attaches a reminder to a file read, folding the read keeps the reminder. There is no `dropThinking` operation. Only the main conversation gets the three tools.
 - Each tool runs after Claude Code's usual `PreToolUse` hooks and permission checks. The plugin does not run shell commands, read files, or send requests to another service.
 - The plugin handles direct Anthropic and Azure Foundry Messages endpoints. Bedrock, Vertex, custom gateways, and hosts that block user mods from seeing model requests are outside this version's scope. If no eligible request was seen, apply reports that fact. No organization settings are changed.
 - The session stores edit IDs, change checks, and the notes you supplied. It does not keep a second copy of the original conversation. Disabling the plugin stops the projection. `/clear` and a new fork start without active edits. A resumed session can use its saved edits while the original targets and the apply call are still present.

@@ -1,13 +1,15 @@
-// Only cache placement differs between some API transcript reads and sends.
-// Keep fields inside tool inputs: a file called "cache_control" is still data.
+// Normalize only host metadata that the sender can omit. Tool inputs stay exact.
 function canonical(value) {
   if (Array.isArray(value)) return value.map(canonical);
   if (!value || typeof value !== 'object') return value;
   return Object.fromEntries(Object.keys(value).sort().map(key => [key, canonical(value[key])]));
 }
 
-function withoutCache(block) {
+function forFingerprint(block) {
   const { cache_control, ...content } = block;
+  if (content.type === 'tool_use' && content.caller?.type === 'direct' && Object.keys(content.caller).length === 1) {
+    delete content.caller;
+  }
   return content;
 }
 
@@ -41,6 +43,43 @@ export function hasReminder(text) {
   return text.includes('<system-reminder');
 }
 
+// Claude can attach a reminder after a read in the session view, then promote
+// it to a separate system row on the wire. Only the actual result is a target.
+export function foldResult(block, label = '', keepTrailingWhitespace = false) {
+  const string = typeof block.content === 'string';
+  const parts = string ? [{ type: 'text', text: block.content }] : block.content;
+  if (!Array.isArray(parts) || !parts.length || !parts.every(plainText)) throw new Error('This tool result has protected content.');
+  const prefix = [];
+  const folded = [];
+  let inReminder = false;
+  for (const part of parts) {
+    if (inReminder) { folded.push(part); continue; }
+    const marker = part.text.indexOf('<system-reminder');
+    let end = part.text.length;
+    if (marker !== -1) {
+      if (!part.text.startsWith('<system-reminder>', marker) || (marker > 0 && part.text[marker - 1] !== '\n')) {
+        throw new Error('This tool result has protected content.');
+      }
+      inReminder = true;
+      end = marker;
+    }
+    if (inReminder || (keepTrailingWhitespace && part === parts.at(-1))) {
+      // The host trims the result before attaching a reminder. Keep its real
+      // separator in each representation; only compare the folded prefix.
+      end = part.text.slice(0, end).trimEnd().length;
+      if (inReminder && !end) { folded.push(part); continue; }
+    }
+    const first = !prefix.length;
+    prefix.push(part.text.slice(0, end));
+    const tail = part.text.slice(end);
+    if (first || tail || part.cache_control) {
+      folded.push({ ...part, text: (first ? label : tail ? '' : '…') + tail });
+    }
+  }
+  if (!prefix.length || (inReminder && !prefix.some(text => text.trim()))) throw new Error('This tool result has protected content.');
+  return { prefix: prefix.join('\n'), content: string ? folded[0].text : folded, attachedReminder: inReminder };
+}
+
 function addUnique(map, key, item) {
   map.set(key, map.has(key) ? null : item);
 }
@@ -55,11 +94,11 @@ export function indexMessages(messages) {
   const rows = messages.map((message, index) => {
     const { role, content } = message;
     const blocks = typeof content === 'string' ? [{ type: 'text', text: content }] : content;
-    if (!['user', 'assistant'].includes(role) || !Array.isArray(blocks)
+    if (!['user', 'assistant', 'system'].includes(role) || !Array.isArray(blocks)
       || blocks.some(block => !block || typeof block.type !== 'string')) {
       throw new Error('Unsupported message format.');
     }
-    const id = `row:${fingerprint([role, blocks.map(withoutCache)])}`;
+    const id = `row:${fingerprint([role, blocks.map(forFingerprint)])}`;
     const row = { id, index, role, blocks };
     addUnique(byRow, id, row);
     blocks.forEach((block, position) => {
@@ -68,7 +107,7 @@ export function indexMessages(messages) {
       if (role === 'user' && block.type === 'tool_result') addUnique(results, block.tool_use_id, slot);
     });
     if (role === 'assistant') lastAssistant = index;
-    else if (!blocks.some(block => block.type === 'tool_result')
+    else if (role === 'user' && !blocks.some(block => block.type === 'tool_result')
       && blocks.some(block => plainText(block) && !hasReminder(block.text))) lastPrompt = index;
     return row;
   });
@@ -100,10 +139,8 @@ export function pairById(view, id) {
   return { call, result };
 }
 
-export function foldWitness(call, result) {
-  const text = resultText(result.block);
-  if (text === null || hasReminder(text)) throw new Error('This tool result has protected content.');
-  return fingerprint([withoutCache(call.block), !!result.block.is_error, text]);
+export function foldWitness(call, result, prefix = foldResult(result.block).prefix) {
+  return fingerprint([forFingerprint(call.block), !!result.block.is_error, prefix]);
 }
 
 export function blockLabel(block) {

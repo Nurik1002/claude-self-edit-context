@@ -113,6 +113,21 @@ test('range witnesses reject interior edits even when endpoints have not moved',
   assert.throws(() => project(indexMessages(messages), edits), /contents of the range changed/);
 });
 
+test('only a result prefix can be folded; attached reminders keep their exact text and structure', () => {
+  const messages = history();
+  const reminder = { ...text('<system-reminder>Keep this</system-reminder>'), cache_control: { type: 'ephemeral' } };
+  const tail = text('Other protected context.');
+  messages[2].content[0].content = [text('file contents'), reminder, tail];
+  const view = indexMessages(messages);
+  const folded = run(view, [{ fold: 'call:a', note: 'file read' }]);
+  assert.deepEqual(folded.messages[2].content[0].content, [text('[folded call:a] file read'), reminder, tail]);
+  assert.throws(() => run(view, [{ foldRange: { from: view.rows[1].id, to: view.rows[3].id, note: 'No' } }]), /protected/);
+  for (const value of ['code mentions <system-reminder>inline</system-reminder>', '<system-reminder>no prefix</system-reminder>']) {
+    messages[2].content[0].content = value;
+    assert.throws(() => run(indexMessages(messages), [{ fold: 'call:a', note: 'No' }]), /protected/);
+  }
+});
+
 test('outline and reads have bounded pages, including Unicode and empty reads', () => {
   const messages = history();
   messages[2].content[0].content = '🪁'.repeat(4000) + '終';

@@ -1,6 +1,7 @@
 import { compilePlan, project } from './edits.js';
 import { outline, readPage } from './inspect.js';
 import { editInput, outlineInput, readInput } from './schema.js';
+import { checkThreshold } from './threshold.js';
 import { indexMessages } from './transcript.js';
 import { hasReceipt, mainRequest, projectRequest, withBody } from './transport.js';
 
@@ -110,7 +111,8 @@ async function send($, event, next) {
   return next(outgoing);
 }
 
-export function register(on) {
+export function register(on, options = {}) {
+  const threshold = options.threshold_tokens ?? 500000;
   on('session.start', async ($, e, next) => {
     await $.tool.register({ name: 'context_outline', isDeferred: false, isReadOnly: true, isConcurrencySafe: true,
       description: 'List current context IDs, active edits and last delivery status. Page with start/limit before editing.', inputSchema: outlineInput });
@@ -126,4 +128,16 @@ export function register(on) {
   on('tool.run', { tool: 'mcp__self-edit-context__context_read' }, ($, e) => toolResult($, e, 'read'));
   on('tool.run', { tool: 'mcp__self-edit-context__edit_context' }, ($, e) => toolResult($, e, 'edit'));
   on('http.fetch', ($, e, next) => send($, e, next));
+  on('turn.step', async function* ($, e, next) {
+    const before = observed;
+    const result = yield* next(e);
+    if (e.agentId === undefined && observed !== before && observed.owner !== null) {
+      try {
+        await checkThreshold($, result.usage, threshold, observed.owner);
+      } catch {
+        // Optional self-editing must never interrupt the user's model response.
+      }
+    }
+    return result;
+  });
 }

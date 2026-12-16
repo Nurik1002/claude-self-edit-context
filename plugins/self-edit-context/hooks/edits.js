@@ -1,4 +1,4 @@
-import { blockById, foldWitness, hasReminder, pairById, plainText, resultText, rowById } from './transcript.js';
+import { blockById, foldResult, foldWitness, hasReminder, pairById, plainText, resultText, rowById } from './transcript.js';
 
 function note(text) {
   if (typeof text !== 'string' || !text.trim() || text.length > 2000 || hasReminder(text)) {
@@ -36,7 +36,9 @@ function closedRange(view, from, to) {
 function fromOperation(view, op) {
   if ('fold' in op) {
     const { call, result } = pairById(view, op.fold);
-    return { kind: 'fold', id: op.fold, witness: foldWitness(call, result), note: note(op.note) };
+    const { prefix, attachedReminder } = foldResult(result.block);
+    const witness = foldWitness(call, result, attachedReminder ? prefix.trimEnd() : prefix);
+    return { kind: 'fold', id: op.fold, witness, note: note(op.note), ...(attachedReminder && { keepTrailingWhitespace: true }) };
   }
   if ('foldRange' in op) {
     const { from, to, note: summary } = op.foldRange;
@@ -83,12 +85,14 @@ export function project(view, edits) {
   for (const edit of edits) {
     if (edit.kind === 'fold') {
       const { call, result } = pairById(view, edit.id);
-      if (result.row.index >= view.boundary || foldWitness(call, result) !== edit.witness) {
+      const folded = foldResult(result.block, `[folded ${edit.id}] ${note(edit.note)}`, edit.keepTrailingWhitespace);
+      const prefix = edit.keepTrailingWhitespace ? folded.prefix.trimEnd() : folded.prefix;
+      if (result.row.index >= view.boundary || foldWitness(call, result, prefix) !== edit.witness) {
         throw new Error('Tool result is current or has changed.');
       }
       claim(call.row, call.position);
       const key = claim(result.row, result.position);
-      replacements.set(key, { ...result.block, content: `[folded ${edit.id}] ${note(edit.note)}` });
+      replacements.set(key, { ...result.block, content: folded.content });
     } else if (edit.kind === 'replace') {
       const { row, position, block } = blockById(view, edit.id);
       if (row.role !== 'assistant' || row.index >= view.lastPrompt || !plainText(block) || hasReminder(block.text)) {

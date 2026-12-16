@@ -7,11 +7,12 @@ const edit = `${prefix}edit_context`;
 const endpoint = 'https://api.anthropic.com/v1/messages?beta=true';
 const logs = 'Successful build.\n'.repeat(1000);
 
-function fixture() {
+function fixture(options) {
   let owner = 'main-session';
-  let value;
-  let version = 0;
+  const stored = new Map();
   let readable = true;
+  const reminders = [];
+  let append = async message => { reminders.push(message); return { uuid: `note-${reminders.length}` }; };
   const tools = [];
   const handlers = new Map();
   const messages = [
@@ -23,20 +24,21 @@ function fixture() {
   ];
   register((event, matcher, callback) => {
     handlers.set(`${event}:${matcher.tool ?? ''}`, callback ?? matcher);
-  });
+  }, options);
   const $ = {
     tool: { register: async tool => { tools.push(tool); } },
-    session: { id: async () => owner, messages: async () => messages },
+    session: { id: async () => owner, messages: async () => messages, append: ({ message }) => append(message) },
     state: {
-      get: async () => {
+      get: async ({ key }) => {
         if (!readable) throw new Error('Session state unavailable.');
-        return { version, value };
+        return stored.get(key) ?? { version: 0 };
       },
-      set: async (key, data, options) => {
+      set: async ({ key }, data, options) => {
         assert.equal(options.lasts, 'transcript');
+        const version = stored.get(key)?.version ?? 0;
         if (options.ifVersion !== version) return { isSet: false, version };
-        value = structuredClone(data);
-        return { isSet: true, version: ++version };
+        stored.set(key, { value: structuredClone(data), version: version + 1 });
+        return { isSet: true, version: version + 1 };
       },
     },
   };
@@ -65,7 +67,21 @@ function fixture() {
     assert.equal(await handlers.get('http.fetch:')($, original, next), response);
     return { original, sent };
   }
-  return { start, send, tool, receipt, messages, changeSession: id => { owner = id; }, loseState: () => { readable = false; } };
+  async function step(usage, { agentId, url } = {}) {
+    const response = { usage };
+    async function* next() {
+      await send({ url });
+      yield 'stream chunk';
+      return response;
+    }
+    const stream = handlers.get('turn.step:')($, { agentId }, next);
+    assert.deepEqual(await stream.next(), { value: 'stream chunk', done: false });
+    const end = await stream.next();
+    assert.equal(end.done, true);
+    assert.equal(end.value, response);
+  }
+  return { start, send, step, tool, receipt, messages, reminders, setAppend: fn => { append = fn; },
+    changeSession: id => { owner = id; }, loseState: () => { readable = false; } };
 }
 
 const fold = { dryRun: true, operations: [{ fold: 'call:t-build', note: 'Build succeeded.' }] };
@@ -166,4 +182,89 @@ test('an unavailable state store passes the original model request through', asy
   f.loseState();
   const { sent, original } = await f.send();
   assert.equal(sent, original);
+});
+
+test('a Foundry read folds and restores when Claude promotes its attached reminder to a system row', async () => {
+  const f = fixture();
+  await f.start();
+  await f.send();
+  const reminder = '<system-reminder>Keep the project rules.</system-reminder>';
+  f.messages[1].content[0].caller = { type: 'direct' };
+  // Claude trims the tool's trailing whitespace before attaching a reminder.
+  f.messages[2].content[0].content = `${logs.trimEnd()}\n\n${reminder}`;
+  const plan = await f.tool('edit_context', fold, 'preview');
+  assert.ok(plan.savedChars > 0, JSON.stringify(plan));
+  await f.tool('edit_context', { apply: plan.plan }, 'apply');
+  f.receipt('apply', plan.plan);
+  const folded = '[folded call:t-build] Build succeeded.';
+  assert.equal((await f.tool('context_read', { id: 'call:t-build' })).text, `${folded}\n\n${reminder}`);
+
+  const messages = structuredClone(f.messages);
+  delete messages[1].content[0].caller;
+  messages[2].content[0].content = `${logs.trimEnd()}\t`;
+  messages.splice(3, 0, { role: 'system', content: [{ type: 'text', text: reminder }] });
+  const body = JSON.stringify({ model: 'claude', messages, tools: ['context_read', 'context_outline', 'edit_context'].map(name => ({ name: prefix + name })) });
+  const route = { url: 'https://sample.services.ai.azure.com/anthropic/v1/messages', body };
+  const sent = await f.send(route);
+  const projected = JSON.parse(sent.sent.init.body).messages;
+  assert.deepEqual(projected, messages.map((m, i) => i === 2 ? { ...m, content: [{ ...m.content[0], content: `${folded}\t` }] } : m));
+  assert.equal((await f.tool('context_outline', {})).transport, 'projected');
+  const undo = await f.tool('edit_context', { dryRun: true, operations: [{ restore: 'all' }] }, 'undo');
+  await f.tool('edit_context', { apply: undo.plan }, 'restore');
+  assert.equal((await f.send(route)).sent.init.body, body);
+});
+
+test('at 500,000 input tokens the main loop queues one reminder; crossing again re-arms it', async () => {
+  const f = fixture();
+  await f.start();
+  // These two large requests must not be added together. Neither output nor
+  // the lifetime split of cache writes belongs in the per-request input count.
+  const almost = { input_tokens: 9, cache_creation_input_tokens: 9990, cache_read_input_tokens: 490000,
+    output_tokens: 1000, cache_creation: { ephemeral_5m_input_tokens: 9990 } };
+  await f.step(almost);
+  await f.step(almost);
+  assert.equal(f.reminders.length, 0);
+  const exact = { ...almost, input_tokens: 10 };
+  await Promise.all([f.step(exact), f.step(exact)]);
+  await f.step({ input_tokens: 510000 });
+  assert.equal(f.reminders.length, 1);
+  assert.equal(f.reminders[0].type, 'user');
+  assert.match(f.reminders[0].content[0].text, /500000 input tokens/);
+  await f.step(almost);
+  await f.step(exact);
+  assert.equal(f.reminders.length, 2);
+});
+
+test('threshold excludes child agents, other endpoints and the disabled setting; forks have their own crossing', async () => {
+  const f = fixture({ threshold_tokens: 20000 });
+  await f.start();
+  const usage = { input_tokens: 20244 };
+  await f.step(usage, { agentId: 'child' });
+  await f.step(usage, { url: 'https://example.invalid/v1/messages' });
+  assert.equal(f.reminders.length, 0);
+  await f.step(usage);
+  f.changeSession('fork');
+  await f.step(usage);
+  assert.equal(f.reminders.length, 2);
+  const disabled = fixture({ threshold_tokens: 0 });
+  await disabled.start();
+  await disabled.step({ input_tokens: 1000000 });
+  assert.equal(disabled.reminders.length, 0);
+});
+
+test('a refused or failed reminder can be retried without interrupting the model stream', async () => {
+  const f = fixture();
+  await f.start();
+  let tries = 0;
+  f.setAppend(async () => {
+    tries++;
+    if (tries === 1) return { deny: 'blocked' };
+    if (tries === 2) throw new Error('busy');
+    return { uuid: 'note' };
+  });
+  for (let i = 0; i < 4; i++) await f.step({ input_tokens: 500000 });
+  assert.equal(tries, 3);
+  f.loseState();
+  await f.step({ input_tokens: 600000 });
+  assert.equal(tries, 3);
 });
