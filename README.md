@@ -72,6 +72,8 @@ Example tool inputs (use actual IDs from the outline and preview):
 
 After a resume, Claude Code can send a different Bash command than the one in the local session view. The preview compares each target with the last outgoing main request. A checkpoint keeps mismatched exchanges. A mismatched individual fold appears under `skipped`. Apply checks the plan again. If a target changes after apply, the request goes out unchanged. `context_read` shows working edits only after provider acceptance.
 
+After a retry, Claude Code can send an older tool list. If the plugin definitions are missing, the plugin checks the active main step, model, and latest completed tool exchange against the local chat. `context_outline` shows `verification: "recent main exchange"` when that check succeeds. The plugin leaves the tool list intact. If the chat cannot be identified, the request goes out unchanged.
+
 ## How this differs from Pi
 
 The design follows Gilad Barnea's MIT-licensed [pi-self-edit-context](https://github.com/giladbarnea/pi-self-edit-context): stable targets, preview before apply, paired tool calls, and reversible edits. Pi can rebuild its own message history. This port uses Claude Code's [mods API](https://code.claude.com/docs/en/plugins/mods/reference) to apply the edits to outbound Messages API requests instead. It does not edit transcript files or call `/compact`.

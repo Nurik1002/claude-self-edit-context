@@ -11,6 +11,15 @@ export function mainBody(messages, options = {}) {
   return JSON.stringify({ messages, tools, stream: true, ...options });
 }
 
+// session.messages({last}) exposes tool summaries, unlike {as:'api'}.
+function summary({ role, content }) {
+  const blocks = typeof content === 'string' ? [{ type: 'text', text: content }] : content;
+  return { role, text: blocks.filter(b => b.type === 'text').map(b => b.text).join('\n'),
+    toolUses: blocks.filter(b => b.type === 'tool_use').map(b => ({ tool_use_id: b.id, tool: b.name, input: b.input })),
+    toolResults: blocks.filter(b => b.type === 'tool_result').map(b => ({ tool_use_id: b.tool_use_id, isError: b.is_error })),
+  };
+}
+
 export function fixture(options, saved = {}) {
   let owner = 'main-session';
   const stored = new Map(Object.entries(saved).map(([key, value]) => [key, { version: 1, value }]));
@@ -26,12 +35,14 @@ export function fixture(options, saved = {}) {
     { role: 'assistant', content: 'Build complete.' },
     { role: 'user', content: 'Summarize it.' },
   ];
+  let recent = messages;
   register((event, matcher, callback) => {
     handlers.set(`${event}:${matcher.tool ?? ''}`, callback ?? matcher);
   }, options);
   const $ = {
     tool: { register: async tool => { tools.push(tool); } },
-    session: { id: async () => owner, messages: async () => messages, append: ({ message }) => append(message) },
+    session: { id: async () => owner, messages: async ({ last }) => last ? recent.slice(-last).map(summary) : messages,
+      append: ({ message }) => append(message) },
     state: {
       get: async ({ key }) => {
         if (!readable) throw new Error('Session state unavailable.');
@@ -65,16 +76,16 @@ export function fixture(options, saved = {}) {
   function receipt(id, planId) {
     record(id, { apply: planId }, 'accepted');
   }
-  async function send({ url = endpoint, origin = 'engine', body, headers = {}, method = 'POST', status = 200 } = {}) {
+  async function send({ url = endpoint, origin = 'engine', httpAgent, body, headers = {}, method = 'POST', status = 200 } = {}) {
     const raw = body ?? JSON.stringify({ model: 'claude', tools: tools.map(({ name }) => ({ name: prefix + name })), messages, stream: true });
     const original = { url, init: { method, headers, body: raw, compress: 'gzip' } };
     let sent;
     const response = { value: { status, isStreaming: true, sendIndex: 1 } };
-    const next = Object.assign(async event => { assert.equal(sent, undefined); sent = event; return response; }, { origin: { plugin: origin } });
+    const next = Object.assign(async event => { assert.equal(sent, undefined); sent = event; return response; }, { origin: { plugin: origin, agentId: httpAgent } });
     assert.equal(await handlers.get('http.fetch:')($, original, next), response);
     return { original, sent };
   }
-  async function step(usage, { agentId, stopReason = 'tool_use', toolUses = [], duringStream, ...request } = {}) {
+  async function step(usage, { agentId, model = 'claude', stepOrigin = 'engine', stopReason = 'tool_use', toolUses = [], duringStream, ...request } = {}) {
     const response = { usage, stopReason, toolUses };
     let exchange;
     async function* next() {
@@ -83,13 +94,14 @@ export function fixture(options, saved = {}) {
       if (duringStream) await duringStream();
       return response;
     }
-    const stream = handlers.get('turn.step:')($, { agentId }, next);
+    next.origin = { plugin: stepOrigin };
+    const stream = handlers.get('turn.step:')($, { agentId, model }, next);
     assert.deepEqual(await stream.next(), { value: 'stream chunk', done: false });
     const end = await stream.next();
     assert.equal(end.done, true);
     assert.equal(end.value, response);
     return exchange;
   }
-  return { start, send, step, tool, record, receipt, messages, reminders, setAppend: fn => { append = fn; },
+  return { start, send, step, tool, record, receipt, messages, reminders, recent: rows => { recent = rows; }, setAppend: fn => { append = fn; },
     changeSession: id => { owner = id; }, loseState: () => { readable = false; } };
 }

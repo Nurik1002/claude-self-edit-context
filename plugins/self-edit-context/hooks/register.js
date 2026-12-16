@@ -2,6 +2,7 @@ import { deliveryFor, previousNotice, reportDelivery } from './delivery.js';
 import { project } from './edits.js';
 import { defaultHistoryTokens } from './history.js';
 import { outline, readPage, searchOriginals } from './inspect.js';
+import { matchesRecentExchange } from './main-step.js';
 import { checkOutgoing, outgoingTargets } from './outgoing.js';
 import { candidates, previewPlan } from './preview.js';
 import { editInput, outlineInput, readInput, toolNames } from './schema.js';
@@ -79,7 +80,7 @@ async function inspectTool($, event, read, tracker) {
   }
   if (delivery && !delivery.measurement && !observed.usage?.inputTokens) await previousNotice($, observed);
   return {
-    transport: observed?.status ?? unseen, delivery,
+    transport: observed?.status ?? unseen, verification: observed?.verification, delivery,
     history: await historyMeter($, observed, tracker.target),
     warning: active.warning, active: ledger.edits.map(edit => edit.id), pending: ledger.pending?.id ?? null,
     candidates: candidates(view, ledger.edits, observed?.targets),
@@ -151,17 +152,34 @@ async function toolResult($, event, action, tracker) {
   }
 }
 
+async function retryView($, messages, steps, step) {
+  try {
+    const recent = await $.session.messages({ last: 16 });
+    if (steps.size !== 1 || !steps.has(step) || step.answered) return;
+    const view = indexMessages(messages);
+    if (matchesRecentExchange(view, recent)) return view;
+  } catch {
+    // A missing or unreadable exchange cannot establish a main request.
+  }
+}
+
 async function send($, event, next, tracker) {
-  const request = mainRequest(event, next.origin.plugin);
+  const steps = [...tracker.steps];
+  if (next.origin.agentId !== undefined || steps.some(step => !step.main)) return next(event);
+  const step = steps.length === 1 ? steps[0] : undefined;
+  const request = mainRequest(event, next.origin.plugin, step);
   if (!request) return next(event);
+  const matched = request.retry && await retryView($, request.body.messages, tracker.steps, step);
+  if (request.retry && !matched) return next(event);
   const sequence = ++tracker.sequence;
   let outgoing = event;
   let ledger, targets, result;
   try {
     ({ ledger } = await loadLedger($));
+    if (step?.owner && ledger.owner !== step.owner) return next(event);
     if (request.unavailable) throw new Error(request.unavailable);
     const { body } = request;
-    const view = indexMessages(body.messages);
+    const view = matched || indexMessages(body.messages);
     targets = outgoingTargets(view, body.model);
     if (ledger.receipt && tracker.rejected === ledger.receipt) throw new Error('The provider rejected this edit. Restore or preview a new plan.');
     result = projectRequest(body, view, ledger);
@@ -177,11 +195,13 @@ async function send($, event, next, tracker) {
   } finally {
     if (sequence === tracker.sequence) {
       const accepted = status >= 200 && status < 300;
+      if (step && accepted) step.answered = true;
       if (outgoing !== event && (status === 400 || status === 422)) tracker.rejected = ledger.receipt;
       if (!accepted) result = { status: status ? `provider returned HTTP ${status}` : 'provider response unavailable' };
       const applied = tracker.applied;
       const sameApply = ledger && applied?.owner === ledger.owner && applied.receipt === ledger.receipt;
       tracker.current = { owner: ledger?.owner, accepted, targets: accepted ? targets : undefined,
+        verification: matched ? 'recent main exchange' : undefined,
         usage: { model: request.body?.model }, baseline: ledger?.baseline ?? (sameApply ? applied.usage : null),
         status: result.status, delivery: ledger && deliveryFor(ledger, result) };
     }
@@ -192,7 +212,7 @@ export function register(on, options = {}) {
   const threshold = options.threshold_tokens ?? 500000;
   const budget = options.history_tokens;
   const target = Number.isSafeInteger(budget) && budget >= 5000 && budget <= 20000 ? budget : defaultHistoryTokens;
-  const tracker = { sequence: 0, current: null, target };
+  const tracker = { sequence: 0, current: null, target, steps: new Set() };
   on('session.start', async ($, e, next) => {
     await $.tool.register({ name: 'context_outline', isDeferred: false, isReadOnly: true, isConcurrencySafe: true,
       description: 'Check measured input, history budget, active checkpoints, delivery and original row IDs. Use limit:1 for a small status check. Use search to find literal text in recoverable originals. candidates[].fold lists individual verified results.', inputSchema: outlineInput });
@@ -210,8 +230,17 @@ export function register(on, options = {}) {
   on('http.fetch', ($, e, next) => send($, e, next, tracker));
   on('turn.step', async function* ($, e, next) {
     const before = tracker.current;
-    const result = yield* next(e);
-    if (e.agentId !== undefined) return result;
+    const main = e.agentId === undefined && next.origin.agentId === undefined && next.origin.plugin === 'engine';
+    const step = { main, model: e.model };
+    tracker.steps.add(step);
+    let result;
+    try {
+      if (main) step.owner = await $.session.id().catch(() => undefined);
+      result = yield* next(e);
+    } finally {
+      tracker.steps.delete(step);
+    }
+    if (!main) return result;
     try {
       if (tracker.current === before) {
         // No eligible request on this main step: don't display a previous
