@@ -374,3 +374,111 @@ test('a refused or failed reminder can be retried without interrupting the model
   await f.step({ input_tokens: 600000 });
   assert.equal(tries, 3);
 });
+
+test('a one-prompt range can shorten completed results without losing thinking, reminders or a live pair', async () => {
+  const f = fixture();
+  await f.start();
+  const reminder = '<system-reminder>Retain this instruction.</system-reminder>';
+  f.messages[1].content.unshift({ type: 'thinking', thinking: 'protected', signature: 'signed' });
+  f.messages[2].content[0].content += `\n${reminder}`;
+  f.messages.splice(3, 2);
+  for (const id of ['done', 'live']) {
+    f.messages.push({ role: 'assistant', content: [{ type: 'tool_use', name: 'Read', id, input: {} }] },
+      { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, content: logs.repeat(2) }] });
+  }
+  await f.send();
+  const { candidates, rows } = await f.tool('context_outline', {});
+  assert.deepEqual(candidates.map(c => c.fold), ['call:done', 'call:t-build']);
+  const range = { from: rows[1].id, to: rows[5].id, note: 'Build and review are complete.' };
+  const plan = await f.tool('edit_context', { dryRun: true, operations: [{ foldRange: range }] }, 'one-prompt');
+  assert.deepEqual(plan.resultOnly[0].folds, plan.activeAfter);
+  assert.deepEqual(plan.activeAfter.toSorted(), ['call:done', 'call:t-build']);
+  const before = await f.send();
+  assert.equal(before.sent, before.original);
+  await f.tool('edit_context', { apply: plan.plan }, 'apply');
+  f.receipt('apply', plan.plan);
+  const projected = JSON.parse((await f.send()).sent.init.body).messages;
+  assert.ok(projected[2].content[0].content.endsWith(`\n${reminder}`));
+  assert.equal(JSON.stringify(projected).split(range.note).length, 2);
+  for (const i of [2, 4]) {
+    assert.match(projected[i].content[0].content, /folded call:/);
+    projected[i] = f.messages[i];
+  }
+  assert.deepEqual(projected, f.messages);
+  // The receipt starts a new step. The former live pair is now complete,
+  // but the applied plan must still cover only the two previewed results.
+  assert.deepEqual((await f.tool('context_outline', {})).candidates.map(c => c.fold), ['call:live']);
+  const undo = await f.tool('edit_context', { dryRun: true, operations: [{ restore: plan.activeAfter[0] }] }, 'undo');
+  await f.tool('edit_context', { apply: undo.plan }, 'undo-apply');
+  f.receipt('undo-apply', undo.plan);
+  await f.send();
+  assert.ok((await f.tool('context_read', { id: plan.activeAfter[1] })).text.includes(range.note));
+});
+
+test('the shortlist covers older pages and a wide range only offers verified pairs wholly inside it', async () => {
+  const f = fixture();
+  await f.start();
+  f.messages.splice(3, 2);
+  for (let i = 0; i < 70; i++) {
+    f.messages.push({ role: 'assistant', content: [{ type: 'tool_use', name: 'Read', id: `r${i}`, input: {} }] },
+      { role: 'user', content: [{ type: 'tool_result', tool_use_id: `r${i}`, content: 'x'.repeat(1000 - i) }] });
+  }
+  f.messages.push({ role: 'assistant', content: 'Done.' }, { role: 'user', content: 'Continue.' });
+  const wire = structuredClone(f.messages);
+  wire[4].content[0].content = 'Changed output';
+  await f.send({ body: mainBody(wire) });
+  const latest = await f.tool('context_outline', { limit: 3 });
+  assert.deepEqual(latest.candidates.map(c => c.fold), ['call:t-build', 'call:r1', 'call:r2', 'call:r3', 'call:r4']);
+  const { rows } = await f.tool('context_outline', { start: 3, limit: 1 });
+  const request = { foldRange: { from: rows[0].id, to: latest.rows[0].id, note: 'Inspected the reports.' } };
+  const plan = await f.tool('edit_context', { dryRun: true, operations: [request] });
+  assert.deepEqual(plan.activeAfter, ['call:r1', 'call:r2', 'call:r3', 'call:r4', 'call:r5']);
+  assert.ok(plan.savedChars > 0);
+});
+
+test('a protected or stale proposal gives usable alternatives and cannot cancel a verified sibling', async () => {
+  const f = fixture();
+  await f.start();
+  f.messages[1].content.push({ type: 'tool_use', name: 'Read', id: 'media', input: {} });
+  f.messages[2].content.push({ type: 'tool_result', tool_use_id: 'media', content: [{ type: 'image' }] });
+  await f.send();
+  const { rows } = await f.tool('context_outline', {});
+  const operations = [
+    { fold: 'call:media', note: 'No.' }, { fold: 'call:missing', note: 'Gone.' },
+    { id: rows[0].blocks[0].id, replacement: null },
+  ];
+  const none = await f.tool('edit_context', { dryRun: true, operations });
+  assert.equal(none.plan, undefined);
+  assert.deepEqual(none.candidates.map(c => c.fold), ['call:t-build']);
+  operations.push({ fold: none.candidates[0].fold, note: 'Checked the build.' });
+  const plan = await f.tool('edit_context', { dryRun: true, operations });
+  assert.deepEqual(plan.activeAfter, ['call:t-build']);
+  assert.equal(plan.skipped.length, 3);
+});
+
+test('a six-million-character Foundry request crosses 500k and accepts a verified edit', async () => {
+  const f = fixture();
+  await f.start();
+  f.messages[2].content[0].content = logs.repeat(340);
+  const route = { url: 'https://sample.services.ai.azure.com/anthropic/v1/messages' };
+  await f.step({ input_tokens: 31, cache_read_input_tokens: 500000 }, route);
+  assert.equal(f.reminders.length, 1);
+  const plan = await f.tool('edit_context', fold, 'large');
+  assert.ok(plan.savedChars > 6000000);
+  await f.tool('edit_context', { apply: plan.plan }, 'apply');
+  f.receipt('apply', plan.plan);
+  const { sent } = await f.send(route);
+  assert.match(JSON.parse(sent.init.body).messages[2].content[0].content, /folded call:t-build/);
+});
+
+test('a main step beyond the index limit still reports usage once and never projects unverified data', async () => {
+  const f = fixture();
+  await f.start();
+  const body = mainBody(Array(4097).fill({ role: 'user', content: 'unchanged' }));
+  for (let i = 0; i < 2; i++) await f.step({ input_tokens: 500000 }, { body });
+  assert.equal(f.reminders.length, 1);
+  assert.match(f.reminders[0].content[0].text, /unavailable/i);
+  assert.deepEqual((await f.tool('context_outline', {})).candidates, []);
+  const { original, sent } = await f.send({ body });
+  assert.equal(sent, original);
+});

@@ -1,8 +1,17 @@
 import { blockById, foldResult, foldWitness, hasReminder, pairById, plainText, resultText, rowById } from './transcript.js';
 
-function note(text) {
-  if (typeof text !== 'string' || !text.trim() || text.length > 2000 || hasReminder(text)) {
-    throw new Error('Use a non-empty note of at most 2000 characters without a system reminder.');
+export const maxOperations = 24;
+export const maxEdits = 96;
+export const maxNoteChars = 2000;
+export const maxRangeNoteChars = 8000;
+
+export function validNote(text, limit) {
+  return typeof text === 'string' && !!text.trim() && text.length <= limit && !hasReminder(text);
+}
+
+function note(text, limit = maxNoteChars) {
+  if (!validNote(text, limit)) {
+    throw new Error(`Use a non-empty note of at most ${limit} characters without a system reminder.`);
   }
   return text;
 }
@@ -33,40 +42,83 @@ function closedRange(view, from, to) {
   return rows;
 }
 
-function fromOperation(view, op) {
+function callId(view, id) {
+  if (typeof id === 'string' && id.startsWith('call:')) return id;
+  const { row, block } = blockById(view, id);
+  if (row.role === 'assistant' && block.type === 'tool_use') return `call:${block.id}`;
+  if (row.role === 'user' && block.type === 'tool_result') return `call:${block.tool_use_id}`;
+  throw new Error('Fold a tool result using candidates[].fold from context_outline.');
+}
+
+export function foldTarget(view, source) {
+  const id = callId(view, source);
+  const { call, result } = pairById(view, id);
+  if (result.row.index >= view.boundary) throw new Error('This tool result is still current.');
+  const { prefix, attachedReminder } = foldResult(result.block);
+  const witness = foldWitness(call, result, attachedReminder ? prefix.trimEnd() : prefix);
+  const edit = { kind: 'fold', id, witness, ...(attachedReminder && { keepTrailingWhitespace: true }) };
+  return { edit, chars: prefix.length };
+}
+
+// Each member is independently restorable. If the first is restored, the next
+// one carries the shared note, so no surviving fold points at a missing summary.
+export function foldLabel(edit, edits) {
+  const label = `[folded ${edit.id}] `;
+  if (!edit.group) return label + note(edit.note);
+  const first = edits.find(item => item.group === edit.group);
+  return label + (first === edit ? `Range summary: ${note(edit.note, maxRangeNoteChars)}` : `Range summary on ${first.id}.`);
+}
+
+function restore(edits, id) {
+  if (id === 'all') return [];
+  const old = edits.find(item => item.id === id);
+  if (!old) throw new Error(`No edit to restore: ${id}`);
+  const rest = edits.filter(item => item !== old);
+  if (!old.group || !old.note) return rest;
+  const next = rest.find(item => item.group === old.group);
+  if (!next) return rest;
+  return rest.map(item => item.group !== old.group ? item : {
+    ...item, group: next.id, ...(item === next && { note: old.note }),
+  });
+}
+
+function textTarget(view, id) {
+  const target = blockById(view, id);
+  const { row, block } = target;
+  if (row.role !== 'assistant' || row.index >= view.lastPrompt || !plainText(block) || hasReminder(block.text)) {
+    throw new Error('Replace only plain assistant text from a completed user turn.');
+  }
+  return target;
+}
+
+export function fromOperation(view, op) {
   if ('fold' in op) {
-    const { call, result } = pairById(view, op.fold);
-    const { prefix, attachedReminder } = foldResult(result.block);
-    const witness = foldWitness(call, result, attachedReminder ? prefix.trimEnd() : prefix);
-    return { kind: 'fold', id: op.fold, witness, note: note(op.note), ...(attachedReminder && { keepTrailingWhitespace: true }) };
+    return { ...foldTarget(view, op.fold).edit, note: note(op.note) };
   }
   if ('foldRange' in op) {
     const { from, to, note: summary } = op.foldRange;
+    note(summary, maxRangeNoteChars);
     const rows = closedRange(view, from, to).map(row => row.id);
-    return { kind: 'range', id: from, rows, note: note(summary) };
+    return { kind: 'range', id: from, rows, note: summary };
   }
   if ('id' in op && 'replacement' in op) {
+    textTarget(view, op.id);
     return { kind: 'replace', id: op.id, text: op.replacement === null ? null : note(op.replacement) };
   }
   throw new Error('Unknown edit. Use fold, foldRange, id/replacement, or restore.');
 }
 
-export function compilePlan(view, active, operations) {
-  if (!Array.isArray(operations) || !operations.length || operations.length > 24) {
-    throw new Error('Use between 1 and 24 operations.');
+export function compilePlan(view, active, operations, select = op => [fromOperation(view, op)]) {
+  if (!Array.isArray(operations) || !operations.length || operations.length > maxOperations) {
+    throw new Error(`Use between 1 and ${maxOperations} operations.`);
   }
   let edits = active.slice();
   for (const op of operations) {
     if (!op || typeof op !== 'object') throw new Error('Expected an edit operation.');
-    if ('restore' in op) {
-      if (op.restore === 'all') edits = [];
-      else {
-        if (!edits.some(edit => edit.id === op.restore)) throw new Error(`No edit to restore: ${op.restore}`);
-        edits = edits.filter(edit => edit.id !== op.restore);
-      }
-    } else edits.push(fromOperation(view, op));
+    if ('restore' in op) edits = restore(edits, op.restore);
+    else edits.push(...select(op, edits));
   }
-  if (edits.length > 96) throw new Error('Restore an edit before adding another (96 active edits).');
+  if (edits.length > maxEdits) throw new Error(`Restore an edit before adding another (${maxEdits} active edits).`);
   return edits;
 }
 
@@ -85,7 +137,7 @@ export function project(view, edits) {
   for (const edit of edits) {
     if (edit.kind === 'fold') {
       const { call, result } = pairById(view, edit.id);
-      const folded = foldResult(result.block, `[folded ${edit.id}] ${note(edit.note)}`, edit.keepTrailingWhitespace);
+      const folded = foldResult(result.block, foldLabel(edit, edits), edit.keepTrailingWhitespace);
       const prefix = edit.keepTrailingWhitespace ? folded.prefix.trimEnd() : folded.prefix;
       if (result.row.index >= view.boundary || foldWitness(call, result, prefix) !== edit.witness) {
         throw new Error('Tool result is current or has changed.');
@@ -94,10 +146,7 @@ export function project(view, edits) {
       const key = claim(result.row, result.position);
       replacements.set(key, { ...result.block, content: folded.content });
     } else if (edit.kind === 'replace') {
-      const { row, position, block } = blockById(view, edit.id);
-      if (row.role !== 'assistant' || row.index >= view.lastPrompt || !plainText(block) || hasReminder(block.text)) {
-        throw new Error('Replace only plain assistant text from a completed user turn.');
-      }
+      const { row, position, block } = textTarget(view, edit.id);
       replacements.set(claim(row, position), edit.text === null ? null : { ...block, text: note(edit.text) });
     } else if (edit.kind === 'range') {
       const rows = closedRange(view, edit.id, edit.rows.at(-1));
@@ -107,7 +156,8 @@ export function project(view, edits) {
       for (const row of rows) {
         row.blocks.forEach((block, i) => replacements.set(claim(row, i), null));
       }
-      replacements.set(`${rows[0].index}/0`, { type: 'text', text: `[folded range ${edit.id}] ${note(edit.note)}` });
+      const summary = note(edit.note, maxRangeNoteChars);
+      replacements.set(`${rows[0].index}/0`, { type: 'text', text: `[folded range ${edit.id}] ${summary}` });
     } else throw new Error('Unknown saved edit.');
   }
   return view.rows.flatMap(row => {

@@ -1,5 +1,10 @@
+import { maxNoteChars, maxOperations, maxRangeNoteChars } from './edits.js';
+
+export const toolNames = ['context_outline', 'context_read', 'edit_context'].map(name => `mcp__self-edit-context__${name}`);
 const id = { type: 'string', minLength: 1, maxLength: 300 };
-const text = { type: 'string', minLength: 1, maxLength: 2000 };
+const text = { type: 'string', minLength: 1, maxLength: maxNoteChars };
+const rangeNote = { ...text, maxLength: maxRangeNoteChars };
+const rowId = { ...id, description: 'Whole row ID (row:…), without a /b suffix.' };
 
 function object(properties, required = []) {
   return { type: 'object', properties, required, additionalProperties: false };
@@ -19,11 +24,11 @@ export const readInput = object({
 export const editInput = object({
   dryRun: { type: 'boolean' },
   operations: {
-    type: 'array', minItems: 1, maxItems: 24,
+    type: 'array', minItems: 1, maxItems: maxOperations,
     items: { oneOf: [
-      object({ fold: id, note: text }, ['fold', 'note']),
-      object({ id, replacement: { anyOf: [text, { type: 'null' }] } }, ['id', 'replacement']),
-      object({ foldRange: object({ from: id, to: id, note: text }, ['from', 'to', 'note']) }, ['foldRange']),
+      object({ fold: { ...id, description: 'Prefer a call:… ID from context_outline.candidates[].fold.' }, note: text }, ['fold', 'note']),
+      object({ id: { ...id, description: 'Old assistant text block ID (row:…/bN).' }, replacement: { anyOf: [text, { type: 'null' }] } }, ['id', 'replacement']),
+      object({ foldRange: object({ from: rowId, to: rowId, note: rangeNote }, ['from', 'to', 'note']) }, ['foldRange']),
       object({ restore: id }, ['restore']),
     ] },
   },
