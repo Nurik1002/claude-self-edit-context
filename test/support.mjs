@@ -1,0 +1,95 @@
+import assert from 'node:assert/strict';
+import { register } from '../plugins/self-edit-context/hooks/register.js';
+
+export const prefix = 'mcp__self-edit-context__';
+const edit = `${prefix}edit_context`;
+export const endpoint = 'https://api.anthropic.com/v1/messages?beta=true';
+export const logs = 'Successful build.\n'.repeat(1000);
+
+export function mainBody(messages, options = {}) {
+  const tools = ['context_read', 'context_outline', 'edit_context'].map(name => ({ name: prefix + name }));
+  return JSON.stringify({ messages, tools, stream: true, ...options });
+}
+
+export function fixture(options, saved = {}) {
+  let owner = 'main-session';
+  const stored = new Map(Object.entries(saved).map(([key, value]) => [key, { version: 1, value }]));
+  let readable = true;
+  const reminders = [];
+  let append = async message => { reminders.push(message); return { uuid: `note-${reminders.length}` }; };
+  const tools = [];
+  const handlers = new Map();
+  const messages = [
+    { role: 'user', content: 'Check the build.' },
+    { role: 'assistant', content: [{ type: 'tool_use', id: 't-build', name: 'Bash', input: { command: 'make' } }] },
+    { role: 'user', content: [{ type: 'tool_result', tool_use_id: 't-build', content: logs }] },
+    { role: 'assistant', content: 'Build complete.' },
+    { role: 'user', content: 'Summarize it.' },
+  ];
+  register((event, matcher, callback) => {
+    handlers.set(`${event}:${matcher.tool ?? ''}`, callback ?? matcher);
+  }, options);
+  const $ = {
+    tool: { register: async tool => { tools.push(tool); } },
+    session: { id: async () => owner, messages: async () => messages, append: ({ message }) => append(message) },
+    state: {
+      get: async ({ key }) => {
+        if (!readable) throw new Error('Session state unavailable.');
+        return stored.get(key) ?? { version: 0 };
+      },
+      set: async ({ key }, data, options) => {
+        assert.equal(options.lasts, 'transcript');
+        const version = stored.get(key)?.version ?? 0;
+        if (options.ifVersion !== version) return { isSet: false, version };
+        stored.set(key, { value: structuredClone(data), version: version + 1 });
+        return { isSet: true, version: version + 1 };
+      },
+    },
+  };
+  async function start() {
+    await handlers.get('session.start:')($, {}, async () => ({}));
+    assert.equal(tools.length, 3);
+    assert.ok(tools.every(tool => tool.isDeferred === false));
+  }
+  async function tool(name, args, id = 'tool-test') {
+    assert.ok(!handlers.has(`tool.call:${prefix}${name}`), 'Do not answer tools ahead of Claude Code permission checks.');
+    const answer = await handlers.get(`tool.run:${prefix}${name}`)($, { tool: prefix + name, tool_use_id: id, ...args });
+    return answer.deny ? answer : JSON.parse(answer.result);
+  }
+  function record(id, input, content) {
+    messages.push(
+      { role: 'assistant', content: [{ type: 'tool_use', name: edit, id, input }] },
+      { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, content }] },
+    );
+  }
+  function receipt(id, planId) {
+    record(id, { apply: planId }, 'accepted');
+  }
+  async function send({ url = endpoint, origin = 'engine', body, headers = {}, method = 'POST', status = 200 } = {}) {
+    const raw = body ?? JSON.stringify({ model: 'claude', tools: tools.map(({ name }) => ({ name: prefix + name })), messages, stream: true });
+    const original = { url, init: { method, headers, body: raw, compress: 'gzip' } };
+    let sent;
+    const response = { value: { status, isStreaming: true, sendIndex: 1 } };
+    const next = Object.assign(async event => { assert.equal(sent, undefined); sent = event; return response; }, { origin: { plugin: origin } });
+    assert.equal(await handlers.get('http.fetch:')($, original, next), response);
+    return { original, sent };
+  }
+  async function step(usage, { agentId, stopReason = 'tool_use', toolUses = [], duringStream, ...request } = {}) {
+    const response = { usage, stopReason, toolUses };
+    let exchange;
+    async function* next() {
+      exchange = await send(request);
+      yield 'stream chunk';
+      if (duringStream) await duringStream();
+      return response;
+    }
+    const stream = handlers.get('turn.step:')($, { agentId }, next);
+    assert.deepEqual(await stream.next(), { value: 'stream chunk', done: false });
+    const end = await stream.next();
+    assert.equal(end.done, true);
+    assert.equal(end.value, response);
+    return exchange;
+  }
+  return { start, send, step, tool, record, receipt, messages, reminders, setAppend: fn => { append = fn; },
+    changeSession: id => { owner = id; }, loseState: () => { readable = false; } };
+}

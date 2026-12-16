@@ -1,12 +1,13 @@
-import { deliveryFor, reportDelivery } from './delivery.js';
+import { deliveryFor, previousNotice, reportDelivery } from './delivery.js';
 import { project } from './edits.js';
-import { outline, readPage } from './inspect.js';
+import { defaultHistoryTokens } from './history.js';
+import { outline, readPage, searchOriginals } from './inspect.js';
 import { checkOutgoing, outgoingTargets } from './outgoing.js';
 import { candidates, previewPlan } from './preview.js';
-import { editInput, outlineInput, readInput } from './schema.js';
-import { checkThreshold } from './threshold.js';
+import { editInput, outlineInput, readInput, toolNames } from './schema.js';
+import { checkThreshold, inputTokens } from './threshold.js';
 import { indexMessages } from './transcript.js';
-import { hasReceipt, mainRequest, projectRequest, withBody } from './transport.js';
+import { checkpointAnchor, hasReceipt, mainRequest, projectRequest, withBody } from './transport.js';
 
 const ledgerKey = { plugin: 'self-edit-context', key: 'ledger' };
 const unseen = 'no supported main request seen';
@@ -34,6 +35,7 @@ function activeView(view, ledger, delivery) {
   if (!hasReceipt(view, ledger.receipt, ledger.lastPlan)) return { edits: [], warning: 'Apply receipt absent from current history.' };
   if (delivery?.status !== 'sent') return { edits: [], warning: delivery?.reason ?? 'Delivery not yet confirmed.' };
   try {
+    checkpointAnchor(view, ledger.edits);
     project(view, ledger.edits);
     return { edits: ledger.edits };
   } catch (error) {
@@ -41,9 +43,32 @@ function activeView(view, ledger, delivery) {
   }
 }
 
+async function historyMeter($, request, targetTokens) {
+  const reading = { targetTokens, inputTokens: request?.usage?.inputTokens };
+  if (!request?.accepted) return reading;
+  try {
+    // The summary breakdown is local. Never issue token-count requests.
+    const usage = await $.session.usage({ breakdown: 'summary' });
+    if (!reading.inputTokens && usage.context.tokens) {
+      reading.inputTokens = usage.context.tokens;
+      reading.source = 'last reported session input';
+    }
+    const categories = usage.context.breakdown?.categories;
+    const setup = categories?.filter(row => row.kind === 'used' && row.id && row.id !== 'messages');
+    if (reading.inputTokens && setup?.length) {
+      reading.estimatedSetupTokens = setup.reduce((n, row) => n + row.tokens, 0);
+      reading.estimatedHistoryTokens = Math.max(0, reading.inputTokens - reading.estimatedSetupTokens);
+    }
+  } catch {
+    // The provider total is still useful when the host has no breakdown.
+  }
+  return reading;
+}
+
 async function inspectTool($, event, read, tracker) {
   const { ledger } = await loadLedger($);
   const view = indexMessages(await $.session.messages({ as: 'api' }));
+  if (!read && event.search !== undefined) return searchOriginals(view, event.search, event.start, event.limit);
   const observed = tracker.current?.owner === ledger.owner ? tracker.current : undefined;
   const delivery = lastDelivery(ledger, observed);
   const active = activeView(view, ledger, delivery);
@@ -51,8 +76,10 @@ async function inspectTool($, event, read, tracker) {
     if (!['working', 'original'].includes(event.source ?? 'working')) throw new Error('Unknown read source.');
     return readPage(view, event.source === 'original' ? [] : active.edits, event.id, event.offset);
   }
+  if (delivery && !delivery.measurement && !observed.usage?.inputTokens) await previousNotice($, observed);
   return {
     transport: observed?.status ?? unseen, delivery,
+    history: await historyMeter($, observed, tracker.target),
     warning: active.warning, active: ledger.edits.map(edit => edit.id), pending: ledger.pending?.id ?? null,
     candidates: candidates(view, ledger.edits, observed?.targets),
     ...outline(view, active.edits, event.start, event.limit),
@@ -75,19 +102,26 @@ async function editTool($, event, tracker) {
     if (!retry && ledger.pending?.id !== event.apply) throw new Error('Unknown or superseded plan. Preview again.');
     const edits = retry ? ledger.edits : ledger.pending.edits;
     checkOutgoing(observed?.targets, edits);
+    checkpointAnchor(view, edits);
     project(view, edits);
     // An interrupted call may have saved state before its result entered the chat.
     // A retry can supply the missing receipt without applying an edit twice.
-    await saveLedger($, version, { ...ledger, edits, receipt: callId, lastPlan: event.apply, pending: retry ? ledger.pending : null });
+    const usage = observed?.usage;
+    await saveLedger($, version, { ...ledger, edits, receipt: callId, lastPlan: event.apply, baseline: usage?.inputTokens ? usage : null,
+      checkpointed: ledger.checkpointed || edits.some(edit => edit.kind === 'checkpoint'),
+      pending: retry ? ledger.pending : null });
+    // If this tool ran before turn.step finished, its exact request's usage
+    // will be filled in later. Never substitute an unrelated prior step.
+    tracker.applied = { owner: ledger.owner, receipt: callId, usage };
     return { status: retry ? 'already accepted' : 'accepted for the next matching request', active: edits.map(edit => edit.id) };
   }
   if (event.dryRun !== true) throw new Error('Preview with dryRun:true and operations, then apply the returned plan ID.');
-  const preview = previewPlan(view, ledger.edits, event.operations, observed?.targets);
+  const preview = previewPlan(view, ledger.edits, event.operations, observed?.targets, { callId, target: tracker.target });
   if (!preview.edits) {
     if (ledger.pending) await saveLedger($, version, { ...ledger, pending: null });
     return preview;
   }
-  const { edits, skipped, resultOnly } = preview;
+  const { edits, skipped, resultOnly, checkpoint } = preview;
   const retained = edits.some(edit => ledger.edits.some(old => old.id === edit.id));
   if (retained && !hasReceipt(view, ledger.receipt, ledger.lastPlan)) {
     throw new Error('Apply receipt absent from current history. Preview restore:all first.');
@@ -96,9 +130,13 @@ async function editTool($, event, tracker) {
   const before = project(view, active.edits);
   const after = project(view, edits);
   const savedChars = JSON.stringify(before).length - JSON.stringify(after).length;
+  if (checkpoint && savedChars <= 0) {
+    if (ledger.pending) await saveLedger($, version, { ...ledger, pending: null });
+    return { status: 'No further reduction available. Continue the task.', savedChars: 0 };
+  }
   const id = `plan:${callId}`;
   await saveLedger($, version, { ...ledger, pending: { id, edits } });
-  return { plan: id, activeAfter: edits.map(edit => edit.id), skipped, resultOnly, savedChars, estimatedTokensSaved: Math.round(savedChars / 4),
+  return { plan: id, activeAfter: edits.map(edit => edit.id), checkpoint, skipped, resultOnly, savedChars, estimatedTokensSaved: Math.round(savedChars / 4),
     cache: 'Editing an older message can invalidate the cached prefix from that point.' };
 }
 
@@ -124,8 +162,9 @@ async function send($, event, next, tracker) {
     const { body } = request;
     const view = indexMessages(body.messages);
     targets = outgoingTargets(view);
+    if (ledger.receipt && tracker.rejected === ledger.receipt) throw new Error('The provider rejected this edit. Restore or preview a new plan.');
     result = projectRequest(body, view, ledger);
-    if (result.body !== undefined) outgoing = withBody(event, result.body);
+    if (result.body !== undefined) outgoing = withBody(event, result);
   } catch (error) {
     result = { status: `original; ${error.message}` };
   }
@@ -137,8 +176,12 @@ async function send($, event, next, tracker) {
   } finally {
     if (sequence === tracker.sequence) {
       const accepted = status >= 200 && status < 300;
+      if (outgoing !== event && (status === 400 || status === 422)) tracker.rejected = ledger.receipt;
       if (!accepted) result = { status: status ? `provider returned HTTP ${status}` : 'provider response unavailable' };
+      const applied = tracker.applied;
+      const sameApply = ledger && applied?.owner === ledger.owner && applied.receipt === ledger.receipt;
       tracker.current = { owner: ledger?.owner, accepted, targets: accepted ? targets : undefined,
+        usage: { model: request.body?.model }, baseline: ledger?.baseline ?? (sameApply ? applied.usage : null),
         status: result.status, delivery: ledger && deliveryFor(ledger, result) };
     }
   }
@@ -146,14 +189,16 @@ async function send($, event, next, tracker) {
 
 export function register(on, options = {}) {
   const threshold = options.threshold_tokens ?? 500000;
-  const tracker = { sequence: 0, current: null };
+  const budget = options.history_tokens;
+  const target = Number.isSafeInteger(budget) && budget >= 5000 && budget <= 20000 ? budget : defaultHistoryTokens;
+  const tracker = { sequence: 0, current: null, target };
   on('session.start', async ($, e, next) => {
     await $.tool.register({ name: 'context_outline', isDeferred: false, isReadOnly: true, isConcurrencySafe: true,
-      description: 'Get up to five large verified tool results from anywhere in the chat in candidates[].fold. Also lists paged rows, accepted edits and confirmed delivery.', inputSchema: outlineInput });
+      description: 'Check measured input, history budget, active checkpoints, delivery and original row IDs. Use limit:1 for a small status check. Use search to find literal text in recoverable originals. candidates[].fold lists individual verified results.', inputSchema: outlineInput });
     await $.tool.register({ name: 'context_read', isDeferred: false, isReadOnly: true, isConcurrencySafe: true,
-      description: 'Read a row, block or completed call result in 4000-character pages. Set source to original to recover folded detail.', inputSchema: readInput });
+      description: 'Read a checkpoint note, row, block or completed call in 4000-character pages. Set source to original with a search hit or original ID to recover detail.', inputSchema: readInput });
     await $.tool.register({ name: 'edit_context', isDeferred: false,
-      description: 'Preview with dryRun:true. Prefer fold using candidates[].fold and a note preserving decisions and checks. foldRange collapses up to 128 closed rows of a past turn. For a live or protected range, resultOnly lists the smaller set of tool outputs offered instead. Check skipped and activeAfter, then apply the plan separately. Restore by active ID or restore:"all".', inputSchema: editInput });
+      description: 'For long tasks preview one cumulative checkpoint with dryRun:true, operations:[{"checkpoint":"summary"}]. It replaces earlier edits and retires whole completed steps, including old thinking. Keep decisions, constraints, paths, checks and open work. Check the preview, then apply its plan separately. For small changes use fold with candidates[].fold or foldRange. Restore by active ID or restore:"all".', inputSchema: editInput });
     return next(e);
   });
   on('tool.offer', { tool: /^mcp__self-edit-context__(context_outline|context_read|edit_context)$/ },
@@ -173,9 +218,19 @@ export function register(on, options = {}) {
         const { ledger } = await loadLedger($);
         tracker.current = { owner: ledger.owner, status: unseen, delivery: deliveryFor(ledger, { status: unseen }) };
       } else if (tracker.current?.accepted) {
-        await checkThreshold($, result.usage, threshold, tracker.current);
+        const current = tracker.current;
+        const tokens = inputTokens(result.usage);
+        if (tokens) {
+          current.usage.inputTokens = tokens;
+          current.usage.model ??= result.usage.model ?? null;
+        }
       }
-      if (tracker.current) await reportDelivery($, tracker.current.owner, tracker.current.delivery);
+      const current = tracker.current;
+      const reported = await reportDelivery($, current);
+      if (current.accepted) {
+        const handled = reported || result.toolUses?.some(call => toolNames.includes(call.name));
+        await checkThreshold($, current, { threshold, target, handled, stopReason: result.stopReason });
+      }
     } catch {
       // Optional self-editing must never interrupt the user's model response.
     }

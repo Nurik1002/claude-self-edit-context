@@ -1,5 +1,6 @@
 import { compilePlan, foldLabel, foldTarget, fromOperation, maxEdits, maxOperations, maxRangeNoteChars, validNote } from './edits.js';
-import { checkOutgoing, matchesOutgoing } from './outgoing.js';
+import { chooseHistory, historyIndex } from './history.js';
+import { checkOutgoing, matchesOutgoing, pairSources } from './outgoing.js';
 import { toolNames } from './schema.js';
 
 const shortlist = 5;
@@ -27,7 +28,8 @@ function verified(view, targets) {
 function remaining(choices, edits) {
   const taken = new Set(edits.map(edit => edit.id));
   const rows = new Set(edits.flatMap(edit => edit.kind === 'range' ? edit.rows : []));
-  return choices.filter(c => !taken.has(c.edit.id) && !rows.has(c.start.id) && !rows.has(c.end.id));
+  const archived = new Set(edits.find(edit => edit.kind === 'checkpoint')?.local.ordinals);
+  return choices.filter(c => !archived.has(c.start.ordinal) && !taken.has(c.edit.id) && !rows.has(c.start.id) && !rows.has(c.end.id));
 }
 
 export function candidates(view, edits, targets) {
@@ -57,7 +59,25 @@ function withinRange(view, range, choices, budget) {
   }));
 }
 
-export function previewPlan(view, active, operations, targets) {
+function checkpointPlan(view, active, operations, options) {
+  const { targets, callId, target } = options;
+  if (!targets) throw new Error('No supported main Messages API request is available to verify these edits.');
+  const note = operations[0]?.checkpoint;
+  if (operations.length !== 1 || !validNote(note, maxRangeNoteChars)) {
+    throw new Error(`Use a checkpoint alone with a cumulative summary of 1–${maxRangeNoteChars} characters and no system reminder.`);
+  }
+  const local = historyIndex(view, pairSources(view));
+  const history = chooseHistory(local, targets.history, { note, target });
+  if (!history) return { savedChars: 0, status: 'Within the history budget or no verified older steps. Continue without another checkpoint.' };
+  const id = `checkpoint:${callId}`;
+  const edit = { kind: 'checkpoint', id, note, local: history.local, wire: history.wire };
+  return { edits: [edit], skipped: [], resultOnly: [], checkpoint: { id, ...history.stats, supersedes: active.length } };
+}
+
+export function previewPlan(view, active, operations, targets, options = {}) {
+  if (Array.isArray(operations) && operations.some(op => op?.checkpoint !== undefined)) {
+    return checkpointPlan(view, active, operations, { ...options, targets });
+  }
   const skipped = [];
   const resultOnly = [];
   let choices;

@@ -14,7 +14,7 @@ function forFingerprint(block) {
 }
 
 // A change detector, not an authorization token. Duplicate row IDs are ambiguous.
-function fingerprint(value) {
+export function fingerprint(value) {
   const text = JSON.stringify(canonical(value));
   let left = 2166136261;
   let right = 5381;
@@ -89,6 +89,7 @@ export function indexMessages(messages) {
   const byRow = new Map();
   const calls = new Map();
   const results = new Map();
+  const assistants = [];
   let lastPrompt = -1;
   let lastAssistant = -1;
   const rows = messages.map((message, index) => {
@@ -106,12 +107,15 @@ export function indexMessages(messages) {
       if (role === 'assistant' && block.type === 'tool_use') addUnique(calls, block.id, slot);
       if (role === 'user' && block.type === 'tool_result') addUnique(results, block.tool_use_id, slot);
     });
-    if (role === 'assistant') lastAssistant = index;
-    else if (role === 'user' && !blocks.some(block => block.type === 'tool_result')
+    if (role === 'assistant') {
+      lastAssistant = index;
+      row.ordinal = assistants.length;
+      assistants.push(row);
+    } else if (role === 'user' && !blocks.some(block => block.type === 'tool_result')
       && blocks.some(block => plainText(block) && !hasReminder(block.text))) lastPrompt = index;
     return row;
   });
-  return { messages, rows, byRow, calls, results, lastPrompt, boundary: Math.max(lastPrompt, lastAssistant) };
+  return { messages, rows, assistants, byRow, calls, results, lastPrompt, boundary: Math.max(lastPrompt, lastAssistant) };
 }
 
 export function rowById(view, id) {

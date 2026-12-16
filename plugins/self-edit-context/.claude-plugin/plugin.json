@@ -1,7 +1,7 @@
 {
   "name": "self-edit-context",
-  "version": "0.2.2",
-  "description": "Let Claude read, fold, and restore parts of its working context without changing the transcript.",
+  "version": "0.3.0",
+  "description": "Let Claude summarize finished work, measure the next request, and recover originals without changing the transcript.",
   "author": { "name": "Nurik1002" },
   "homepage": "https://github.com/Nurik1002/claude-self-edit-context",
   "engines": { "claude-code": ">=2.1.348" },
@@ -11,9 +11,17 @@
     "threshold_tokens": {
       "type": "number",
       "title": "Self-edit at this many input tokens",
-      "description": "Ask Claude to fold finished work when a main request reaches this size. Set to 0 to turn it off.",
+      "description": "Ask Claude to checkpoint finished work when a main request reaches this size. Set to 0 to turn it off.",
       "default": 500000,
       "min": 0
+    },
+    "history_tokens": {
+      "type": "number",
+      "title": "History token target",
+      "description": "Aim for this much conversation history after a checkpoint. Protected and current work can exceed the target.",
+      "default": 12000,
+      "min": 5000,
+      "max": 20000
     }
   }
 }
