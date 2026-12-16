@@ -1,4 +1,5 @@
 import { project } from './edits.js';
+import { allowsMain } from './main-step.js';
 import { toolNames } from './schema.js';
 
 // The 4 MiB limit on a mod's own $.http.fetch call is not an indexing
@@ -6,8 +7,9 @@ import { toolNames } from './schema.js';
 const maxBodyChars = 16 * 1024 * 1024;
 const endpoint = /^https:\/\/(?:api\.anthropic\.com\/v1\/messages|[a-z0-9-]+\.services\.ai\.azure\.com\/anthropic\/v1\/messages)(?:\?[^#]*)?$/i;
 
-export function mainRequest(event, origin) {
+export function mainRequest(event, origin, step) {
   if (origin !== 'engine' || event.init?.method !== 'POST' || !endpoint.test(event.url)) return null;
+  if (!allowsMain(event.init.headers, step?.owner)) return null;
   if (Object.keys(event.init.headers ?? {}).some(key => ['content-md5', 'digest', 'content-digest', 'signature', 'signature-input'].includes(key.toLowerCase()))) return null;
   const raw = event.init.body;
   if (typeof raw !== 'string') return null;
@@ -16,7 +18,11 @@ export function mainRequest(event, origin) {
     const body = JSON.parse(raw);
     if (!Array.isArray(body?.messages) || !Array.isArray(body.tools)) return null;
     const tools = new Set(body.tools.map(tool => tool.name));
-    return toolNames.every(name => tools.has(name)) ? { body } : null;
+    if (toolNames.every(name => tools.has(name))) return { body };
+    // After an SDK retry the engine can revert to its startup tool list.
+    // Only a live, matching main step can request the second identity check.
+    if (!step?.owner || step.answered || !step.model || body.model !== step.model || body.stream !== true || !tools.size) return null;
+    return { body, retry: true };
   } catch {
     return null;
   }
@@ -42,6 +48,18 @@ export function hasReceipt(view, receipt, planId) {
     && call.block.name === toolNames[2] && call.block.input?.apply === planId && !result.block.is_error;
 }
 
+// A replay without the tool schema can serialize the preview arguments as
+// strings. Decode just this field once, without changing the sent tool call.
+function matchesPreview(input, note) {
+  if (input?.apply !== undefined || ![true, 'true'].includes(input?.dryRun)) return false;
+  let operations = input.operations;
+  if (typeof operations === 'string') {
+    try { operations = JSON.parse(operations); } catch { return false; }
+  }
+  return Array.isArray(operations) && operations.length === 1 && operations[0]?.checkpoint === note
+    && Object.keys(operations[0]).length === 1;
+}
+
 // The summary is already a real assistant message: the checkpoint tool input.
 // Keep it once, at its original authority, instead of inventing a user turn.
 export function checkpointAnchor(view, edits) {
@@ -50,9 +68,8 @@ export function checkpointAnchor(view, edits) {
   const id = edit.id.slice('checkpoint:'.length);
   const call = view.calls.get(id);
   const result = view.results.get(id);
-  const input = call?.block.input;
-  if (!call || call.block.name !== toolNames[2] || input?.dryRun !== true || input.operations?.length !== 1
-    || input.operations[0]?.checkpoint !== edit.note || !result || result.row.index !== call.row.index + 1 || result.block.is_error) {
+  if (!call || call.block.name !== toolNames[2] || !matchesPreview(call.block.input, edit.note)
+    || !result || result.row.index !== call.row.index + 1 || result.block.is_error) {
     throw new Error('The original checkpoint summary is missing or changed.');
   }
   return view.messages[call.row.index];
