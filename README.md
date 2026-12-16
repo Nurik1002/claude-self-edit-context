@@ -67,7 +67,7 @@ Example tool inputs (use actual IDs from the outline and preview):
 {"operations":[{"restore":"call:toolu_example"}],"dryRun":true}
 ```
 
-- A **fold** shortens a completed text result and keeps the tool call. Copy `candidates[].fold` into `fold`. A unique tool call or result block ID (`row:…/bN`) also resolves to its `call:` ID. Check that the work is done before choosing a result. A single note can use up to 2,000 characters.
+- A **fold** shortens a completed text result and keeps the tool call. Copy `candidates[].fold` into `fold`. A unique tool call or result block ID (`row:…/bN`) also resolves to its `call:` ID. Check that the work is done before choosing a result. `candidates[].maxNoteChars` gives the 2,000-character limit. If `skipped[].reason` says the note is too long, shorten it and preview the same ID again.
 - A **replacement** (`id`, `replacement`) edits an old assistant text block; `null` removes it.
 - A **range** (`foldRange: {from, to, note}`) uses whole row IDs. It can replace up to 128 complete rows from a finished turn. In a single long turn, or when a range includes protected content or a partial pair, check `resultOnly`. The preview can offer up to five complete results inside those bounds instead. It keeps every call, the rest of the rows and all protected blocks. The results share one range note of up to 8,000 characters.
 - `restore` takes an active edit ID or `"all"`. Restores use the same preview and apply steps. Each result in `resultOnly` can be restored separately. The note stays with the first remaining result. Restore an overlapping edit before replacing it.
