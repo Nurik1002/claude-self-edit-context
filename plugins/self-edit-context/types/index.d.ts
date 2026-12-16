@@ -1,0 +1,18 @@
+declare module 'claude-code' {
+  type ContextEdit =
+    | { kind: 'fold'; id: string; witness: string; note: string }
+    | { kind: 'replace'; id: string; text: string | null }
+    | { kind: 'range'; id: string; rows: string[]; note: string };
+
+  interface PluginState {
+    'self-edit-context': {
+      ledger: {
+        owner: string;
+        receipt: string | null;
+        lastPlan: string | null;
+        edits: ContextEdit[];
+        pending: { id: string; edits: ContextEdit[] } | null;
+      };
+    };
+  }
+}

@@ -1,0 +1,12 @@
+{
+  "name": "nurik-context-tools",
+  "description": "Reversible working-context tools for Claude Code.",
+  "owner": { "name": "Nurik1002" },
+  "plugins": [
+    {
+      "name": "self-edit-context",
+      "source": "./plugins/self-edit-context",
+      "description": "Preview, apply, and undo edits to Claude's working context."
+    }
+  ]
+}
