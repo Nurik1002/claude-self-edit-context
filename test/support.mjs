@@ -102,6 +102,13 @@ export function fixture(options, saved = {}) {
     assert.equal(end.value, response);
     return exchange;
   }
-  return { start, send, step, tool, record, receipt, messages, reminders, recent: rows => { recent = rows; }, setAppend: fn => { append = fn; },
+  function resume() {
+    const saved = Object.fromEntries(Array.from(stored, ([key, entry]) => [key, structuredClone(entry.value)]));
+    const next = fixture(options, saved);
+    next.messages.splice(0, next.messages.length, ...structuredClone(messages));
+    next.changeSession(owner);
+    return next;
+  }
+  return { start, resume, send, step, tool, record, receipt, messages, reminders, recent: rows => { recent = rows; }, setAppend: fn => { append = fn; },
     changeSession: id => { owner = id; }, loseState: () => { readable = false; } };
 }

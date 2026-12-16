@@ -11,8 +11,8 @@ declare module 'claude-code' {
 
   interface PluginState {
     'self-edit-context': {
-      threshold: { owner: string; threshold: number; strategy?: 'checkpoint'; retryAt?: number } | null;
-      deliveryNotice: { owner: string; plan: string; receipt?: string; status: string; measurement?: InputChange } | null;
+      threshold: { owner: string; threshold: number; strategy?: 'checkpoint'; retryAt?: number; receipt?: string } | null;
+      deliveryNotice: { owner: string; plan: string; receipt?: string; status: string; measurement?: InputChange; model?: string } | null;
       ledger: {
         owner: string;
         receipt: string | null;

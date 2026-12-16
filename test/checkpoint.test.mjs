@@ -94,6 +94,97 @@ test('inspecting a checkpoint cancels the follow-up even across a small dip in i
   assert.equal(f.reminders.length, 1);
 });
 
+async function partialCheckpoint(before, after) {
+  const f = fixture();
+  await f.start();
+  f.messages[2].content[0].content = logs.repeat(4);
+  await f.step({ input_tokens: before - 1000 });
+  const { plan } = await preview(f);
+  await f.step({ input_tokens: 1000, cache_read_input_tokens: before - 1000 }, {
+    toolUses: [{ name: `${prefix}edit_context`, input: { apply: plan } }],
+  });
+  await apply(f, plan);
+  await f.step({ input_tokens: 100, cache_creation_input_tokens: after - 100 });
+  assert.equal(f.reminders.length, 2, 'the crossing and the accepted edit');
+  assert.match(f.reminders[1].content[0].text, new RegExp(`${before} → ${after}`));
+  return f;
+}
+
+test('a large confirmed cut into the 80–100% band permits one new crossing, including after resume', async () => {
+  const f = await partialCheckpoint(630000, 430000);
+  await f.step({ input_tokens: 499999 }, { stopReason: 'end_turn' });
+  assert.equal(f.reminders.length, 2);
+  const resumed = f.resume();
+  await resumed.start();
+  await resumed.step({ input_tokens: 500000 });
+  assert.equal(resumed.reminders.length, 1);
+  assert.match(resumed.reminders[0].content[0].text, /reached the self-edit threshold/);
+  await resumed.step({ input_tokens: 510000 }, { toolUses: [{ name: `${prefix}context_outline` }] });
+  const later = resumed.resume();
+  await later.start();
+  await later.step({ input_tokens: 490000 });
+  await later.step({ input_tokens: 750000 }, { stopReason: 'end_turn' });
+  assert.equal(later.reminders.length, 0, 'the same delivery cannot keep opening new cycles');
+});
+
+test('an already high resumed chat retries a refused crossing and allows only one unanswered follow-up', async () => {
+  const resumed = (await partialCheckpoint(610000, 440000)).resume();
+  await resumed.start();
+  let attempts = 0;
+  resumed.setAppend(async message => {
+    if (!attempts++) return { deny: 'busy' };
+    resumed.reminders.push(message);
+    return { uuid: 'queued' };
+  });
+  await resumed.step({ input_tokens: 690000 });
+  await resumed.step({ input_tokens: 700000 });
+  await resumed.step({ input_tokens: 710000 }, { stopReason: 'end_turn' });
+  await resumed.step({ input_tokens: 810000 }, { stopReason: 'end_turn' });
+  assert.equal(attempts, 3);
+  assert.match(resumed.reminders[0].content[0].text, /700000 input tokens/);
+  assert.match(resumed.reminders[1].content[0].text, /deferred the checkpoint/);
+});
+
+test('a streamed apply keeps its measured model across a restart', async () => {
+  const f = fixture({ threshold_tokens: 30000 });
+  await f.start();
+  f.messages[2].content[0].content = logs.repeat(4);
+  await f.step({ input_tokens: 39000 });
+  const { plan } = await preview(f);
+  await f.step({ input_tokens: 41000 }, {
+    toolUses: [{ name: `${prefix}edit_context`, input: { apply: plan } }],
+    duringStream: () => apply(f, plan),
+  });
+  await f.step({ input_tokens: 26000 });
+  const resumed = f.resume();
+  await resumed.start();
+  await resumed.step({ input_tokens: 35000 }, { body: mainBody(resumed.messages, adaptive) });
+  assert.equal(resumed.reminders.length, 0);
+  await resumed.step({ input_tokens: 31000 });
+  assert.equal(resumed.reminders.length, 1);
+});
+
+test('a small cut or one still over budget needs real growth before a new reminder', async () => {
+  for (const [before, after] of [[501000, 499000], [640000, 510000]]) {
+    const f = await partialCheckpoint(before, after);
+    await f.step({ input_tokens: after + 2000 }, { stopReason: 'end_turn' });
+    await f.step({ input_tokens: after + 99999 }, { stopReason: 'end_turn' });
+    assert.equal(f.reminders.length, 2);
+    await f.step({ input_tokens: after + 100000 });
+    assert.equal(f.reminders.length, 3);
+    assert.match(f.reminders[2].content[0].text, /reached the self-edit threshold/);
+  }
+});
+
+test('a non-saving edit or a different deployment cannot re-arm a closed cycle', async () => {
+  const increased = await partialCheckpoint(520000, 522000);
+  await increased.step({ input_tokens: 750000 }, { stopReason: 'end_turn' });
+  assert.equal(increased.reminders.length, 2);
+  const switched = await partialCheckpoint(650000, 450000);
+  await switched.step({ input_tokens: 700000 }, { body: mainBody(switched.messages, adaptive) });
+  assert.equal(switched.reminders.length, 2);
+});
+
 test('a deliberate restore across the threshold does not immediately ask to summarize again', async () => {
   const f = fixture({ threshold_tokens: 30000 });
   await f.start();

@@ -29,7 +29,8 @@ function notice(delivery) {
 
 // A tool can start while the response is still streaming. Give an early
 // outline the same confirmed measurement as the last delivery notice.
-export async function previousNotice($, { owner, delivery }) {
+export async function previousNotice($, request) {
+  const { owner, delivery } = request;
   const { value, version } = await $.state.get(noticeKey);
   const { plan, receipt, status } = delivery;
   if (value?.owner !== owner || value.plan !== plan || value.status !== status) return { reported: false, version };
@@ -37,7 +38,12 @@ export async function previousNotice($, { owner, delivery }) {
   // the first checkpoint reminder on upgrade. It has no bound token counts.
   if (value.receipt === undefined) return { reported: true, version };
   const reported = value.receipt === receipt;
-  if (reported && value.measurement) delivery.measurement = value.measurement;
+  if (reported && value.measurement) {
+    delivery.measurement = value.measurement;
+    // A streaming apply can save the ledger before its usage arrives. On
+    // resume, only this receipt's confirmed notice can fill in that baseline.
+    if (value.model) request.baseline ??= { model: value.model, inputTokens: value.measurement.beforeInputTokens };
+  }
   return { reported, version };
 }
 
@@ -49,7 +55,7 @@ export async function reportDelivery($, request) {
   const { plan, receipt, status } = delivery;
   const measured = measurement(request);
   if (measured) delivery.measurement = measured;
-  const record = { owner, plan, receipt, status, ...(measured && { measurement: measured }) };
+  const record = { owner, plan, receipt, status, ...(measured && { measurement: measured, model: request.usage.model }) };
   const claim = await $.state.set(noticeKey, record, { ifVersion: version, lasts: 'transcript' });
   if (!claim.isSet) return;
   let queued = false;
