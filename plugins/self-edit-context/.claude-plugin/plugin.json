@@ -1,6 +1,6 @@
 {
   "name": "self-edit-context",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "Let Claude read, fold, and restore parts of its working context without changing the transcript.",
   "author": { "name": "Nurik1002" },
   "homepage": "https://github.com/Nurik1002/claude-self-edit-context",

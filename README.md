@@ -25,9 +25,9 @@ Claude receives the instruction on the next normal model request. If the chat is
 
 | Tool | What Claude can do |
 | --- | --- |
-| `context_outline` | Page through rows and block IDs. `active` lists accepted edits. `delivery` shows whether the last main request used them, how many it used, and the measured change in message length. |
+| `context_outline` | `candidates` lists up to five large, verified tool results from anywhere in the chat, even on a short page. `active` lists accepted edits. `delivery` shows whether the last main request used them, how many it used, and the change in message length. |
 | `context_read` | Read a row, block, or completed call result. Choose `working` or `original`. Use the returned offset for the next 4,000 Unicode characters. |
-| `edit_context` | Preview a batch with `dryRun: true`. Check `activeAfter` and `skipped`, then apply the exact plan in a separate call. A batch with no matching folds returns no plan. |
+| `edit_context` | Preview a batch with `dryRun: true`. Check `activeAfter`, `resultOnly`, `skipped`, and the estimated savings. Apply the exact plan in a separate call. If no targets qualify, the preview returns suggestions instead of a plan. |
 
 Example tool inputs (use actual IDs from the outline):
 
@@ -41,7 +41,10 @@ Example tool inputs (use actual IDs from the outline):
 {"operations":[{"restore":"call:toolu_example"}],"dryRun":true}
 ```
 
-A **fold** shortens a text-only tool result and keeps its call and ID. A **replacement** (`id`, `replacement`) edits an old assistant text block; `null` removes it. A **range** (`foldRange: {from, to, note}`) replaces complete rows from a finished turn, including both halves of every tool call in the range. `restore` takes an active edit ID or `"all"`. Restores use the same preview and apply steps. Overlapping edits are refused: restore the first edit before replacing it.
+- A **fold** shortens a completed text result and keeps the tool call. Copy `candidates[].fold` into `fold`. A unique tool call or result block ID (`row:…/bN`) also resolves to its `call:` ID. Check that the work is done before choosing a result. A single note can use up to 2,000 characters.
+- A **replacement** (`id`, `replacement`) edits an old assistant text block; `null` removes it.
+- A **range** (`foldRange: {from, to, note}`) uses whole row IDs. It can replace up to 128 complete rows from a finished turn. In a single long turn, or when a range includes protected content or a partial pair, check `resultOnly`. The preview can offer up to five complete results inside those bounds instead. It keeps every call, the rest of the rows and all protected blocks. The results share one range note of up to 8,000 characters.
+- `restore` takes an active edit ID or `"all"`. Restores use the same preview and apply steps. Each result in `resultOnly` can be restored separately. The note stays with the first remaining result. Restore an overlapping edit before replacing it.
 
 After a resume, Claude Code can send a different Bash command than the one in the local session view. The preview compares each target with the last outgoing main request. A mismatched fold is listed under `skipped`; other matching folds can still form a plan. Apply checks that plan again. If a target changes after apply, the whole request goes out unchanged. Claude receives a short delivery update on its next normal step. `context_read` shows a fold in the working view only after a successful provider response. The original stays available throughout.
 
@@ -54,7 +57,7 @@ The design follows Gilad Barnea's MIT-licensed [pi-self-edit-context](https://gi
 - The plugin handles direct Anthropic and Azure Foundry Messages endpoints. Bedrock, Vertex, custom gateways, and hosts that block user mods from seeing model requests are outside this version's scope. Without an eligible request to verify, new folds cannot be previewed or applied. Restoring all edits stays available.
 - The session stores edit IDs, change checks, and the notes you supplied. It does not keep a second copy of the original conversation. Disabling the plugin stops the projection. `/clear` and a new fork start without active edits. A resumed session can use its saved edits while the original targets and the apply call are still present.
 - An edit never splits a tool pair. If a target changes, occurs twice, or disappears after native compaction, the plugin sends the original request. Use `context_outline` to see why, then preview `restore: "all"` to clear stale edits. Details already removed by Claude Code's own compaction cannot be recovered by this plugin.
-- Claude Code exposes at most 4,096 messages to a mod and limits the request body available to the hook to 4 MiB. Requests outside these limits do not use the edits.
+- The plugin checks at most 4,096 messages and 16,777,216 characters of uncompressed request JSON. If it cannot check a large request, it sends the original. A successful main step can still report the token threshold and tell Claude to continue without retrying that edit.
 - `estimatedTokensSaved` is a rough estimate from the change in serialized message length. A lower token count does not guarantee a lower bill: edits can invalidate part of the prompt cache. The native context meter and auto-compaction still see the original conversation.
 
 ## Check a checkout

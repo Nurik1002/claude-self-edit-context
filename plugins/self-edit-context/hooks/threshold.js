@@ -9,11 +9,11 @@ function inputTokens(usage) {
   return parts.reduce((total, part) => total + part, 0);
 }
 
-export async function checkThreshold($, usage, threshold, requestOwner) {
+export async function checkThreshold($, usage, threshold, request) {
   const tokens = inputTokens(usage);
   if (!tokens || !Number.isSafeInteger(threshold) || threshold <= 0) return;
   const owner = await $.session.id();
-  if (owner !== requestOwner) return;
+  if (owner !== request.owner) return;
 
   const { version, value } = await $.state.get(key);
   const notified = value?.owner === owner && value.threshold === threshold;
@@ -27,7 +27,10 @@ export async function checkThreshold($, usage, threshold, requestOwner) {
   if (!claim.isSet) return;
   let queued = false;
   try {
-    const text = `This request used ${tokens} input tokens and reached the ${threshold}-token self-edit threshold. Before continuing the task, call context_outline. Summarize finished work with edit_context: preview a batch of folds, then apply the returned plan if it saves space. Keep decisions, paths, checks, open questions and current work. Check delivery with context_outline and continue the user's task. If nothing can safely be shortened, continue without editing.`;
+    const action = request.targets
+      ? 'Call context_outline. Choose finished results from candidates[].fold. Preview them in one edit_context batch with short notes. Check skipped and resultOnly, then apply the plan if useful. Keep decisions, paths, checks and open work. Check delivery and continue the task. If no safe candidate exists, continue without editing.'
+      : 'Target verification is unavailable for this request. Continue the task without retrying edits on it.';
+    const text = `This request used ${tokens} input tokens and reached the ${threshold}-token self-edit threshold. ${action}`;
     const response = await $.session.append({ message: { type: 'user', content: [{ type: 'text', text }] } });
     queued = !response.deny;
   } finally {

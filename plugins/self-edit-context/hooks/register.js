@@ -1,7 +1,8 @@
 import { deliveryFor, reportDelivery } from './delivery.js';
-import { compilePlan, project } from './edits.js';
+import { project } from './edits.js';
 import { outline, readPage } from './inspect.js';
-import { checkOutgoing, matchesOutgoing, outgoingTargets } from './outgoing.js';
+import { checkOutgoing, outgoingTargets } from './outgoing.js';
+import { candidates, previewPlan } from './preview.js';
 import { editInput, outlineInput, readInput } from './schema.js';
 import { checkThreshold } from './threshold.js';
 import { indexMessages } from './transcript.js';
@@ -53,6 +54,7 @@ async function inspectTool($, event, read, tracker) {
   return {
     transport: observed?.status ?? unseen, delivery,
     warning: active.warning, active: ledger.edits.map(edit => edit.id), pending: ledger.pending?.id ?? null,
+    candidates: candidates(view, ledger.edits, observed?.targets),
     ...outline(view, active.edits, event.start, event.limit),
   };
 }
@@ -80,20 +82,14 @@ async function editTool($, event, tracker) {
     return { status: retry ? 'already accepted' : 'accepted for the next matching request', active: edits.map(edit => edit.id) };
   }
   if (event.dryRun !== true) throw new Error('Preview with dryRun:true and operations, then apply the returned plan ID.');
-  const draft = compilePlan(view, ledger.edits, event.operations);
-  if (!observed?.targets) checkOutgoing(undefined, draft);
-  const skipped = [];
-  const edits = draft.filter(edit => {
-    if (edit.kind !== 'fold' || matchesOutgoing(observed.targets, edit)) return true;
-    skipped.push({ id: edit.id, reason: 'Tool call or result changed, is missing, or is not finished in the outgoing request.' });
-    return false;
-  });
-  if (skipped.length && !edits.length && !event.operations.some(op => 'restore' in op)) {
+  const preview = previewPlan(view, ledger.edits, event.operations, observed?.targets);
+  if (!preview.edits) {
     if (ledger.pending) await saveLedger($, version, { ...ledger, pending: null });
-    return { error: 'No proposed fold matched the outgoing request. Nothing was applied.', skipped, savedChars: 0 };
+    return preview;
   }
-  checkOutgoing(observed?.targets, edits);
-  if (edits.some(edit => ledger.edits.includes(edit)) && !hasReceipt(view, ledger.receipt, ledger.lastPlan)) {
+  const { edits, skipped, resultOnly } = preview;
+  const retained = edits.some(edit => ledger.edits.some(old => old.id === edit.id));
+  if (retained && !hasReceipt(view, ledger.receipt, ledger.lastPlan)) {
     throw new Error('Apply receipt absent from current history. Preview restore:all first.');
   }
   const active = activeView(view, ledger, lastDelivery(ledger, observed));
@@ -102,7 +98,7 @@ async function editTool($, event, tracker) {
   const savedChars = JSON.stringify(before).length - JSON.stringify(after).length;
   const id = `plan:${callId}`;
   await saveLedger($, version, { ...ledger, pending: { id, edits } });
-  return { plan: id, activeAfter: edits.map(edit => edit.id), skipped, savedChars, estimatedTokensSaved: Math.round(savedChars / 4),
+  return { plan: id, activeAfter: edits.map(edit => edit.id), skipped, resultOnly, savedChars, estimatedTokensSaved: Math.round(savedChars / 4),
     cache: 'Editing an older message can invalidate the cached prefix from that point.' };
 }
 
@@ -117,13 +113,15 @@ async function toolResult($, event, action, tracker) {
 }
 
 async function send($, event, next, tracker) {
-  const body = mainRequest(event, next.origin.plugin);
-  if (!body) return next(event);
+  const request = mainRequest(event, next.origin.plugin);
+  if (!request) return next(event);
   const sequence = ++tracker.sequence;
   let outgoing = event;
   let ledger, targets, result;
   try {
     ({ ledger } = await loadLedger($));
+    if (request.unavailable) throw new Error(request.unavailable);
+    const { body } = request;
     const view = indexMessages(body.messages);
     targets = outgoingTargets(view);
     result = projectRequest(body, view, ledger);
@@ -138,8 +136,10 @@ async function send($, event, next, tracker) {
     return response;
   } finally {
     if (sequence === tracker.sequence) {
-      if (!(status >= 200 && status < 300)) result = { status: status ? `provider returned HTTP ${status}` : 'provider response unavailable' };
-      tracker.current = { owner: ledger?.owner, targets, status: result.status, delivery: ledger && deliveryFor(ledger, result) };
+      const accepted = status >= 200 && status < 300;
+      if (!accepted) result = { status: status ? `provider returned HTTP ${status}` : 'provider response unavailable' };
+      tracker.current = { owner: ledger?.owner, accepted, targets: accepted ? targets : undefined,
+        status: result.status, delivery: ledger && deliveryFor(ledger, result) };
     }
   }
 }
@@ -149,11 +149,11 @@ export function register(on, options = {}) {
   const tracker = { sequence: 0, current: null };
   on('session.start', async ($, e, next) => {
     await $.tool.register({ name: 'context_outline', isDeferred: false, isReadOnly: true, isConcurrencySafe: true,
-      description: 'List context IDs, accepted edits and confirmed delivery on the last main request. Page with start/limit before editing.', inputSchema: outlineInput });
+      description: 'Get up to five large verified tool results from anywhere in the chat in candidates[].fold. Also lists paged rows, accepted edits and confirmed delivery.', inputSchema: outlineInput });
     await $.tool.register({ name: 'context_read', isDeferred: false, isReadOnly: true, isConcurrencySafe: true,
       description: 'Read a row, block or completed call result in 4000-character pages. Set source to original to recover folded detail.', inputSchema: readInput });
     await $.tool.register({ name: 'edit_context', isDeferred: false,
-      description: 'Shorten finished work. Keep decisions, paths, checks and open work in the note. Preview fold, foldRange, text replacement or restore with dryRun:true. Check skipped IDs and apply the verified plan separately. Delivery is confirmed on the next main request. Restore by ID or use restore:"all".', inputSchema: editInput });
+      description: 'Preview with dryRun:true. Prefer fold using candidates[].fold and a note preserving decisions and checks. foldRange collapses up to 128 closed rows of a past turn. For a live or protected range, resultOnly lists the smaller set of tool outputs offered instead. Check skipped and activeAfter, then apply the plan separately. Restore by active ID or restore:"all".', inputSchema: editInput });
     return next(e);
   });
   on('tool.offer', { tool: /^mcp__self-edit-context__(context_outline|context_read|edit_context)$/ },
@@ -172,8 +172,8 @@ export function register(on, options = {}) {
         // request's folds as if they had reached the current model.
         const { ledger } = await loadLedger($);
         tracker.current = { owner: ledger.owner, status: unseen, delivery: deliveryFor(ledger, { status: unseen }) };
-      } else if (tracker.current?.targets) {
-        await checkThreshold($, result.usage, threshold, tracker.current.owner);
+      } else if (tracker.current?.accepted) {
+        await checkThreshold($, result.usage, threshold, tracker.current);
       }
       if (tracker.current) await reportDelivery($, tracker.current.owner, tracker.current.delivery);
     } catch {

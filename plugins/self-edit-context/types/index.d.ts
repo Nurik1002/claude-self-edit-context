@@ -1,6 +1,7 @@
 declare module 'claude-code' {
   type ContextEdit =
-    | { kind: 'fold'; id: string; witness: string; note: string; keepTrailingWhitespace?: boolean }
+    | { kind: 'fold'; id: string; witness: string; keepTrailingWhitespace?: boolean; note: string; group?: string }
+    | { kind: 'fold'; id: string; witness: string; keepTrailingWhitespace?: boolean; group: string; note?: never }
     | { kind: 'replace'; id: string; text: string | null }
     | { kind: 'range'; id: string; rows: string[]; note: string };
 

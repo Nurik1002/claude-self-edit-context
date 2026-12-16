@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { compilePlan, project } from '../plugins/self-edit-context/hooks/edits.js';
 import { outline, readPage } from '../plugins/self-edit-context/hooks/inspect.js';
+import { outgoingTargets } from '../plugins/self-edit-context/hooks/outgoing.js';
+import { candidates, previewPlan } from '../plugins/self-edit-context/hooks/preview.js';
 import { indexMessages } from '../plugins/self-edit-context/hooks/transcript.js';
 
 const text = value => ({ type: 'text', text: value });
@@ -56,6 +58,63 @@ test('a closed range can cover multiple pairs and a conclusion; undo restores ex
   assert.equal(run(view, [{ restore: from }], folded.edits).messages, messages);
   assert.throws(() => run(view, [{ foldRange: { from, to: from, note: 'incomplete' } }]), /split/);
   assert.throws(() => run(view, [operation, { fold: 'call:a', note: 'again' }]), /Overlapping/);
+});
+
+test('a unique tool block can name its exact pair; other blocks and ambiguous rows cannot', () => {
+  const messages = history();
+  const view = indexMessages(messages);
+  for (const row of [view.rows[1], view.rows[2]]) {
+    const { edits, messages: sent } = run(view, [{ fold: `${row.id}/b1`, note: 'Second result.' }]);
+    assert.equal(edits[0].id, 'call:b');
+    assert.equal(sent[2].content[0], messages[2].content[0]);
+    assert.match(sent[2].content[1].content[0].text, /folded call:b/);
+  }
+  for (const row of [view.rows[0], view.rows[3]]) {
+    assert.throws(() => run(view, [{ fold: `${row.id}/b0`, note: 'Wrong kind.' }]), /tool/i);
+  }
+  messages.push(structuredClone(messages[2]));
+  assert.throws(() => run(indexMessages(messages), [{ fold: `${view.rows[2].id}/b0`, note: 'Duplicate.' }]), /ambiguous/);
+});
+
+test('a nearly full chat suggests only usable folds and keeps the last slot in a larger batch', () => {
+  const ids = Array.from({ length: 100 }, (_, i) => `file-${i}`);
+  const view = indexMessages([row('user', text('Check the files.')),
+    row('assistant', ...ids.map(id => call(id))), row('user', ...ids.map(id => result(id, 'x'.repeat(250)))),
+    row('assistant', text('Finished.'))]);
+  const targets = outgoingTargets(view);
+  const operations = ids.map(id => ({ fold: `call:${id}`, note: 'Checked.' }));
+  const active = [0, 24, 48, 72].reduce((edits, start) =>
+    compilePlan(view, edits, operations.slice(start, Math.min(start + 24, 95))), []);
+  const choices = candidates(view, active, targets);
+  assert.deepEqual(choices.map(item => item.fold), ['call:file-95']);
+  const plan = previewPlan(view, active, operations.slice(95, 97), targets);
+  assert.deepEqual(plan.edits.slice(0, 95), active);
+  assert.equal(plan.edits.at(-1).id, choices[0].fold);
+  assert.deepEqual(plan.skipped.map(item => item.id), ['call:file-96']);
+  assert.deepEqual(candidates(view, plan.edits, targets), []);
+});
+
+test('a long range summary survives a partial restore and occupies the plan and request only once', () => {
+  const messages = [row('user', text('Read the reports.')),
+    row('assistant', call('a'), call('b')), row('user', result('a', 'A'.repeat(18000)), result('b', 'B'.repeat(15000))),
+    row('assistant', text('Review finished.'))];
+  const view = indexMessages(messages);
+  const targets = outgoingTargets(view);
+  const range = { from: view.rows[1].id, to: view.rows[2].id, note: 'Reviewed. '.repeat(500) };
+  const plan = previewPlan(view, [], [{ foldRange: range }], targets);
+  assert.equal(plan.edits.length, 2);
+  assert.equal(JSON.stringify(plan.edits).split(range.note).length, 2);
+  assert.equal(JSON.stringify(project(view, plan.edits)).split(range.note).length, 2);
+  const next = previewPlan(view, plan.edits, [{ restore: 'call:a' }], targets);
+  const sent = project(view, next.edits);
+  assert.equal(sent[2].content[0], messages[2].content[0]);
+  assert.ok(sent[2].content[1].content.endsWith(range.note));
+  assert.equal(project(view, plan.edits)[2].content[0].content.includes(range.note), true);
+  for (const note of [' ', '<system-reminder>keep this</system-reminder>', 'x'.repeat(10000)]) {
+    const invalid = previewPlan(view, [], [{ foldRange: { ...range, note } }, { fold: 'call:b', note: 'Read B.' }], targets);
+    assert.deepEqual(invalid.edits.map(e => e.id), ['call:b']);
+    assert.equal(invalid.skipped.length, 1);
+  }
 });
 
 test('replacement and removal use stable IDs, preserve cache marks and refuse duplicates', () => {

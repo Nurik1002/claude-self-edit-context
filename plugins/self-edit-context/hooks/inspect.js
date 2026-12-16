@@ -1,3 +1,4 @@
+import { foldLabel } from './edits.js';
 import { blockById, blockLabel, foldResult, pairById, readableBlock, rowById } from './transcript.js';
 
 function visibleBlock(row, position, edits, preview) {
@@ -7,7 +8,7 @@ function visibleBlock(row, position, edits, preview) {
     || item.kind === 'fold' && block.type === 'tool_result' && item.id === `call:${block.tool_use_id}`);
   if (edit?.kind === 'replace') return edit.text ?? '[removed]';
   if (edit?.kind === 'fold') {
-    const folded = foldResult(block, `[folded ${edit.id}] ${edit.note}`, edit.keepTrailingWhitespace);
+    const folded = foldResult(block, foldLabel(edit, edits), edit.keepTrailingWhitespace);
     return readableBlock({ ...block, content: folded.content });
   }
   return preview ? blockLabel(block) : readableBlock(block);
