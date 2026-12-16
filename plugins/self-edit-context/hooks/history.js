@@ -1,4 +1,5 @@
 import { fingerprint, hasReminder, plainText } from './transcript.js';
+import { historyBudget } from './vision.js';
 
 export const defaultHistoryTokens = 12000;
 const boundary = { type: 'text', text: '[Earlier step summarized.]' };
@@ -28,8 +29,8 @@ function closedStep(view, row) {
 // Never retain request bodies, signed blocks or readable text in the tracker.
 // System rows can be separate on the wire. Assistant ordinals and independent
 // stamps let us bind the exact selection in both representations.
-export function historyIndex(view, folds) {
-  const steps = view.assistants.map(row => {
+export function historySteps(view, folds) {
+  return view.assistants.map(row => {
     const step = closedStep(view, row);
     if (!step) return;
     const pairs = step.calls.map(id => folds.get(`call:${id}`));
@@ -38,7 +39,10 @@ export function historyIndex(view, folds) {
     const chars = JSON.stringify(view.messages[row.index]).length + JSON.stringify(results).length;
     return { ordinal: row.ordinal, key: step.key, stamp: step.stamp, pairs, thinking: step.thinking, chars };
   });
-  return { steps, chars: JSON.stringify(view.messages).length };
+}
+
+export function historyIndex(view, folds, model) {
+  return { steps: historySteps(view, folds), ...historyBudget(view.messages, model) };
 }
 
 function uniqueSteps(steps) {
@@ -61,14 +65,17 @@ function selection(steps) {
 
 // Spend the budget on the newest work. Older protected steps can leave the
 // history above target. New work can never enter an already previewed cut.
-export function chooseHistory(local, wire, options) {
-  const available = uniqueSteps(local.steps);
+export function chooseHistory(localSteps, wire, options) {
+  const available = uniqueSteps(localSteps);
   const sent = uniqueSteps(wire.steps);
   const session = [];
   const request = [];
-  let remaining = wire.chars + JSON.stringify(options.note).length;
+  // Media is protected: every image stays, regardless of the chosen steps.
+  const imageTokens = wire.images?.estimatedTokens ?? 0;
+  const textBudget = (options.target - imageTokens) * 4;
+  let remaining = wire.textChars + JSON.stringify(options.note).length;
   for (const step of wire.steps) {
-    if (remaining <= options.target * 4) break;
+    if (remaining <= textBudget) break;
     if (!step || !sent.get(step.key)) continue;
     const match = available.get(step.key);
     if (!match || match.ordinal <= (session.at(-1)?.ordinal ?? -1)) continue;
@@ -83,7 +90,8 @@ export function chooseHistory(local, wire, options) {
     toolPairs: request.reduce((n, step) => n + step.pairs.length, 0),
     thinkingBlocks: request.reduce((n, step) => n + step.thinking, 0),
     targetHistoryTokens: options.target,
-    estimatedHistoryTokens: Math.ceil(remaining / 4),
+    estimatedHistoryTokens: imageTokens + Math.max(0, Math.ceil(remaining / 4)),
+    images: wire.images,
   };
   return { local: selection(session), wire: selection(request), stats };
 }
