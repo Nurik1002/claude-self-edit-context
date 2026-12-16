@@ -16,7 +16,7 @@ test('loads the tool definitions and hides them from child agents', async ($, on
   }
 });
 
-test('registered tools inspect and preview real API-shaped blocks using the native state API', async ($, on) => {
+test('inspection uses the native session; folds need outgoing proof and restores remain available without it', async ($, on) => {
   on('session.id', () => ({ value: 'session-a' }));
   on('session.messages', () => ({ value: [
     { role: 'user', content: [{ type: 'text', text: 'Read the file.' }] },
@@ -29,13 +29,14 @@ test('registered tools inspect and preview real API-shaped blocks using the nati
   expect(JSON.parse(String(listed.result)).totalRows).toBe(5);
   const preview = await $.tool.run({ tool: edit, tool_use_id: 'p-native', dryRun: true,
     operations: [{ fold: 'call:toolu_file', note: 'Guide read.' }] });
-  const plan = JSON.parse(String(preview.result));
-  expect(plan.plan).toBe('plan:p-native');
-  expect(plan.savedChars > 0).toBe(true);
+  expect(JSON.parse(String(preview.result)).error).toContain('No supported main Messages API request');
+  const restore = await $.tool.run({ tool: edit, tool_use_id: 'r-native', dryRun: true, operations: [{ restore: 'all' }] });
+  const plan = JSON.parse(String(restore.result));
+  expect(plan.plan).toBe('plan:r-native');
   const after = await $.tool.run({ tool: outline });
   expect(JSON.parse(String(after.result)).pending).toBe(plan.plan);
   const original = await $.tool.run({ tool: read, id: 'call:toolu_file', source: 'original' });
   expect(JSON.parse(String(original.result)).text).toBe('example '.repeat(100));
-  const unsupported = await $.tool.run({ tool: edit, tool_use_id: 'a-native', apply: plan.plan });
-  expect(JSON.parse(String(unsupported.result)).error).toContain('No supported main Messages API request');
+  const applied = await $.tool.run({ tool: edit, tool_use_id: 'a-native', apply: plan.plan });
+  expect(JSON.parse(String(applied.result)).active).toEqual([]);
 });

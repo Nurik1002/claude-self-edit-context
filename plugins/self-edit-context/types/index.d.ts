@@ -7,6 +7,7 @@ declare module 'claude-code' {
   interface PluginState {
     'self-edit-context': {
       threshold: { owner: string; threshold: number } | null;
+      deliveryNotice: { owner: string; plan: string; status: string } | null;
       ledger: {
         owner: string;
         receipt: string | null;

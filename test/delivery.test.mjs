@@ -58,19 +58,19 @@ function fixture(options) {
       { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, content: 'accepted' }] },
     );
   }
-  async function send({ url = endpoint, origin = 'engine', body, headers = {}, method = 'POST' } = {}) {
+  async function send({ url = endpoint, origin = 'engine', body, headers = {}, method = 'POST', status = 200 } = {}) {
     const raw = body ?? JSON.stringify({ model: 'claude', tools: tools.map(({ name }) => ({ name: prefix + name })), messages, stream: true });
     const original = { url, init: { method, headers, body: raw, compress: 'gzip' } };
     let sent;
-    const response = { value: { status: 200, isStreaming: true, sendIndex: 1 } };
+    const response = { value: { status, isStreaming: true, sendIndex: 1 } };
     const next = Object.assign(async event => { assert.equal(sent, undefined); sent = event; return response; }, { origin: { plugin: origin } });
     assert.equal(await handlers.get('http.fetch:')($, original, next), response);
     return { original, sent };
   }
-  async function step(usage, { agentId, url } = {}) {
+  async function step(usage, { agentId, ...request } = {}) {
     const response = { usage };
     async function* next() {
-      await send({ url });
+      await send(request);
       yield 'stream chunk';
       return response;
     }
@@ -85,6 +85,74 @@ function fixture(options) {
 }
 
 const fold = { dryRun: true, operations: [{ fold: 'call:t-build', note: 'Build succeeded.' }] };
+
+function mainBody(messages) {
+  const tools = ['context_read', 'context_outline', 'edit_context'].map(name => ({ name: prefix + name }));
+  return JSON.stringify({ messages, tools, stream: true });
+}
+
+test('a resumed chat previews only the verified part of a batch and reports the actual delivery', async () => {
+  const f = fixture();
+  await f.start();
+  f.messages[1].content.push({ type: 'tool_use', id: 't-file', name: 'Read', input: { file_path: 'build.log' } });
+  f.messages[2].content.push({ type: 'tool_result', tool_use_id: 't-file', content: logs });
+  function outbound() {
+    const messages = structuredClone(f.messages);
+    messages[1].content[0].input.command = 'cd /another/directory && make';
+    return mainBody(messages);
+  }
+  await f.send({ body: outbound() });
+  const unsafe = await f.tool('edit_context', fold, 'unsafe');
+  assert.equal(unsafe.plan, undefined);
+  assert.deepEqual(unsafe.skipped.map(x => x.id), ['call:t-build']);
+  const ops = [...fold.operations, { fold: 'call:t-file', note: 'Log confirms the build.' }];
+  const preview = await f.tool('edit_context', { dryRun: true, operations: ops }, 'mixed');
+  assert.deepEqual(preview.activeAfter, ['call:t-file']);
+  assert.deepEqual(preview.skipped.map(x => x.id), ['call:t-build']);
+  assert.ok(preview.savedChars < logs.length + 1100 && preview.savedChars > logs.length - 100);
+  await f.tool('edit_context', { apply: preview.plan }, 'accepted');
+  f.receipt('accepted', preview.plan);
+  const body = outbound();
+  const { sent } = await f.send({ body });
+  const wire = JSON.parse(sent.init.body).messages;
+  assert.equal(wire[1].content[0].input.command, 'cd /another/directory && make');
+  assert.equal(wire[2].content[0].content, logs);
+  assert.match(wire[2].content[1].content, /folded call:t-file/);
+  await f.step({ input_tokens: 120 }, { body });
+  await f.step({ input_tokens: 120 }, { body });
+  const outline = await f.tool('context_outline', {});
+  assert.equal(outline.delivery.status, 'sent');
+  assert.equal(outline.delivery.savedChars, body.length - sent.init.body.length);
+  assert.equal(f.reminders.length, 1);
+  assert.match(f.reminders[0].content[0].text, /sent/i);
+});
+
+test('a preview is rechecked at apply; a later wire-only change fails closed and warns once', async () => {
+  const f = fixture();
+  await f.start();
+  await f.send();
+  const preview = await f.tool('edit_context', fold, 'preview');
+  function changed() {
+    const messages = structuredClone(f.messages);
+    messages[2].content[0].content = 'Changed only in the outgoing request.';
+    return mainBody(messages);
+  }
+  await f.send({ body: changed() });
+  assert.match((await f.tool('edit_context', { apply: preview.plan }, 'early')).error, /outgoing request/i);
+  await f.send();
+  await f.tool('edit_context', { apply: preview.plan }, 'apply');
+  f.receipt('apply', preview.plan);
+  await f.step({ input_tokens: 5000 }, { body: changed() });
+  await f.step({ input_tokens: 5100 }, { body: changed() });
+  assert.equal(f.reminders.length, 1);
+  assert.match(f.reminders[0].content[0].text, /not sent/i);
+  const outline = await f.tool('context_outline', {});
+  assert.equal(outline.delivery.status, 'not sent');
+  assert.match(outline.warning, /changed/i);
+  assert.equal((await f.tool('context_read', { id: 'call:t-build' })).text, logs.slice(0, 4000));
+  const restore = await f.tool('edit_context', { dryRun: true, operations: [{ restore: 'all' }] }, 'restore');
+  assert.deepEqual((await f.tool('edit_context', { apply: restore.plan }, 'undo')).active, []);
+});
 
 test('main path from registration and preview to sent body, read-original and undo', async () => {
   const f = fixture();
@@ -184,6 +252,43 @@ test('an unavailable state store passes the original model request through', asy
   assert.equal(sent, original);
 });
 
+test('only a successful provider response confirms delivery; notices follow each change once', async () => {
+  const f = fixture();
+  await f.start();
+  await f.send();
+  const preview = await f.tool('edit_context', fold, 'p');
+  await f.tool('edit_context', { apply: preview.plan }, 'accept');
+  f.receipt('accept', preview.plan);
+  await f.step({}, { status: 429 });
+  const rejected = await f.tool('context_outline', {});
+  assert.equal(rejected.delivery.status, 'not sent');
+  assert.equal(rejected.delivery.savedChars, 0);
+  assert.match(rejected.warning, /HTTP 429/);
+  await f.step({ input_tokens: 20 });
+  await f.step({ input_tokens: 25 });
+  assert.equal((await f.tool('context_outline', {})).delivery.status, 'sent');
+  await f.step({}, { url: 'https://example.invalid/v1/messages' });
+  assert.equal((await f.tool('context_outline', {})).delivery.status, 'not sent');
+  assert.equal(f.reminders.length, 3);
+});
+
+test('retrying a restore whose receipt was lost can confirm that originals reached the provider', async () => {
+  const f = fixture();
+  await f.start();
+  await f.send();
+  const preview = await f.tool('edit_context', fold, 'p');
+  await f.tool('edit_context', { apply: preview.plan }, 'a');
+  f.receipt('a', preview.plan);
+  await f.send();
+  const restore = await f.tool('edit_context', { dryRun: true, operations: [{ restore: 'all' }] }, 'r');
+  await f.tool('edit_context', { apply: restore.plan }, 'lost');
+  await f.tool('edit_context', { apply: restore.plan }, 'retry');
+  f.receipt('retry', restore.plan);
+  const { original, sent } = await f.send();
+  assert.equal(sent, original);
+  assert.equal((await f.tool('context_outline', {})).delivery.status, 'restored');
+});
+
 test('a Foundry read folds and restores when Claude promotes its attached reminder to a system row', async () => {
   const f = fixture();
   await f.start();
@@ -197,7 +302,7 @@ test('a Foundry read folds and restores when Claude promotes its attached remind
   await f.tool('edit_context', { apply: plan.plan }, 'apply');
   f.receipt('apply', plan.plan);
   const folded = '[folded call:t-build] Build succeeded.';
-  assert.equal((await f.tool('context_read', { id: 'call:t-build' })).text, `${folded}\n\n${reminder}`);
+  assert.ok((await f.tool('context_read', { id: 'call:t-build' })).text.startsWith('Successful build.'));
 
   const messages = structuredClone(f.messages);
   delete messages[1].content[0].caller;
@@ -209,6 +314,7 @@ test('a Foundry read folds and restores when Claude promotes its attached remind
   const projected = JSON.parse(sent.sent.init.body).messages;
   assert.deepEqual(projected, messages.map((m, i) => i === 2 ? { ...m, content: [{ ...m.content[0], content: `${folded}\t` }] } : m));
   assert.equal((await f.tool('context_outline', {})).transport, 'projected');
+  assert.equal((await f.tool('context_read', { id: 'call:t-build' })).text, `${folded}\n\n${reminder}`);
   const undo = await f.tool('edit_context', { dryRun: true, operations: [{ restore: 'all' }] }, 'undo');
   await f.tool('edit_context', { apply: undo.plan }, 'restore');
   assert.equal((await f.send(route)).sent.init.body, body);
