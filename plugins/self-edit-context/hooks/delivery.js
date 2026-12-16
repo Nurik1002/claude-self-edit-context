@@ -9,21 +9,55 @@ export function deliveryFor(ledger, result) {
     savedChars: status === 'sent' ? result.savedChars : 0, ...(status === 'not sent' && { reason: result.status }) };
 }
 
-export async function reportDelivery($, owner, delivery) {
-  if (!delivery || await $.session.id() !== owner) return;
+function measurement(request) {
+  const { baseline, usage, delivery } = request;
+  if (delivery.status === 'not sent' || !baseline?.inputTokens || !usage?.inputTokens) return;
+  if (!baseline.model || baseline.model !== usage.model) return;
+  return { beforeInputTokens: baseline.inputTokens, afterInputTokens: usage.inputTokens,
+    netInputTokensSaved: baseline.inputTokens - usage.inputTokens };
+}
+
+function notice(delivery) {
+  if (delivery.status === 'not sent') return `Context edits were not sent or could not be confirmed: ${delivery.reason}. Check context_outline or restore stale edits. Do not count the estimated savings.`;
+  const result = delivery.status === 'sent'
+    ? `The provider accepted the request with ${delivery.count} context edit(s) sent.`
+    : 'The provider received the original messages after the restore.';
+  const measured = delivery.measurement;
+  if (!measured) return `${result} No comparable input token counts are available. Serialized character change: ${delivery.savedChars} saved.`;
+  return `${result} Measured input: ${measured.beforeInputTokens} → ${measured.afterInputTokens} tokens, including new activity. Continue the task. Use context_outline search and context_read source:original for exact details.`;
+}
+
+// A tool can start while the response is still streaming. Give an early
+// outline the same confirmed measurement as the last delivery notice.
+export async function previousNotice($, { owner, delivery }) {
   const { value, version } = await $.state.get(noticeKey);
-  const { plan, status, count, savedChars } = delivery;
-  if (value?.owner === owner && value.plan === plan && value.status === status) return;
-  const claim = await $.state.set(noticeKey, { owner, plan, status }, { ifVersion: version, lasts: 'transcript' });
+  const { plan, receipt, status } = delivery;
+  if (value?.owner !== owner || value.plan !== plan || value.status !== status) return { reported: false, version };
+  // A 0.2.x notice already announced this outcome. Repeating it would consume
+  // the first checkpoint reminder on upgrade. It has no bound token counts.
+  if (value.receipt === undefined) return { reported: true, version };
+  const reported = value.receipt === receipt;
+  if (reported && value.measurement) delivery.measurement = value.measurement;
+  return { reported, version };
+}
+
+export async function reportDelivery($, request) {
+  const { owner, delivery } = request;
+  if (!delivery || await $.session.id() !== owner) return;
+  const { reported, version } = await previousNotice($, request);
+  if (reported) return;
+  const { plan, receipt, status } = delivery;
+  const measured = measurement(request);
+  if (measured) delivery.measurement = measured;
+  const record = { owner, plan, receipt, status, ...(measured && { measurement: measured }) };
+  const claim = await $.state.set(noticeKey, record, { ifVersion: version, lasts: 'transcript' });
   if (!claim.isSet) return;
   let queued = false;
   try {
-    let text = 'The provider received the original messages after the restore.';
-    if (status === 'sent') text = `The provider accepted the request with ${count} context edit(s) sent. The serialized messages were ${savedChars} characters shorter (negative means longer).`;
-    if (status === 'not sent') text = `Context edits were not sent or could not be confirmed: ${delivery.reason}. Check context_outline and preview again or restore stale edits. Do not count the estimated savings.`;
-    const response = await $.session.append({ message: { type: 'user', content: [{ type: 'text', text }] } });
+    const response = await $.session.append({ message: { type: 'user', content: [{ type: 'text', text: notice(delivery) }] } });
     queued = !response.deny;
   } finally {
     if (!queued) await $.state.set(noticeKey, null, { ifVersion: claim.version, lasts: 'transcript' });
   }
+  return true;
 }

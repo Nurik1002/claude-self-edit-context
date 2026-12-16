@@ -1,3 +1,4 @@
+import { retireSteps } from './history.js';
 import { blockById, foldResult, foldWitness, hasReminder, pairById, plainText, resultText, rowById } from './transcript.js';
 
 export const maxOperations = 24;
@@ -124,7 +125,7 @@ export function compilePlan(view, active, operations, select = op => [fromOperat
 
 // Resolve every target before emitting a message. A stale or overlapping target
 // rejects the entire projection; the caller can send the original request.
-export function project(view, edits) {
+export function project(view, edits, surface = 'local') {
   if (!edits.length) return view.messages;
   const replacements = new Map();
   const occupied = new Set();
@@ -135,7 +136,9 @@ export function project(view, edits) {
     return key;
   }
   for (const edit of edits) {
-    if (edit.kind === 'fold') {
+    if (edit.kind === 'checkpoint') {
+      retireSteps(view, edit[surface], (row, i, value) => replacements.set(claim(row, i), value));
+    } else if (edit.kind === 'fold') {
       const { call, result } = pairById(view, edit.id);
       const folded = foldResult(result.block, foldLabel(edit, edits), edit.keepTrailingWhitespace);
       const prefix = edit.keepTrailingWhitespace ? folded.prefix.trimEnd() : folded.prefix;

@@ -11,6 +11,7 @@ function object(properties, required = []) {
 }
 
 export const outlineInput = object({
+  search: { type: 'string', minLength: 1, maxLength: 256, description: 'Find exact text in originals. Use a hit id and offset with context_read source:original.' },
   start: { type: 'integer', minimum: 0, description: 'First row (zero-based). Defaults to the latest page.' },
   limit: { type: 'integer', minimum: 1, maximum: 40 },
 });
@@ -26,6 +27,7 @@ export const editInput = object({
   operations: {
     type: 'array', minItems: 1, maxItems: maxOperations,
     items: { oneOf: [
+      object({ checkpoint: { ...rangeNote, description: 'One cumulative summary for all finished steps. Use alone; replaces old edits. Include decisions, evidence, unresolved work and the next step.' } }, ['checkpoint']),
       object({ fold: { ...id, description: 'Prefer a call:… ID from context_outline.candidates[].fold.' }, note: text }, ['fold', 'note']),
       object({ id: { ...id, description: 'Old assistant text block ID (row:…/bN).' }, replacement: { anyOf: [text, { type: 'null' }] } }, ['id', 'replacement']),
       object({ foldRange: object({ from: rowId, to: rowId, note: rangeNote }, ['from', 'to', 'note']) }, ['foldRange']),

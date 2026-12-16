@@ -1,6 +1,6 @@
 # Self-edit context for Claude Code
 
-Give Claude three tools to inspect its chat, replace finished work with a short note, and recover the original detail later. Claude chooses what to fold and writes the note. The plugin makes no extra model calls. It changes the copy of the conversation sent to the model; the original messages stay in the local transcript.
+Claude can replace hundreds of finished steps with one **checkpoint**, a short summary it writes itself. It can search the original conversation, read exact details, or undo the checkpoint later. The plugin changes the copy sent to the model. The original messages stay in Claude Code's transcript.
 
 ## Install
 
@@ -13,23 +13,45 @@ claude plugin install self-edit-context@nurik-context-tools
 
 After the branch is merged, new installs can omit `#feature/reversible-context-edits`. Start a new chat. For a single session from a checkout, use `claude --plugin-dir ./plugins/self-edit-context`. No API key, server, extra runtime, or package install is needed for the plugin.
 
-In a long task, try: **“Fold the finished file reads into a note. Keep the decisions and open questions. If you need an exact line later, read the original.”** You can also ask Claude to undo an edit or restore all edits.
+In a long task, try: **“Checkpoint the finished work now. Keep the decisions and open questions. Check the actual input count after applying it.”** To undo it, ask Claude to **“Restore all context edits.”**
 
-## Automatic self-edit at 500,000 tokens
+## When Claude self-edits
 
-After a main chat request reaches **500,000 input tokens**, the plugin asks Claude to inspect finished work, preview useful folds, apply them, and continue the task. It counts uncached input, cache reads, and cache writes for that single request. It does not count output tokens or add up earlier requests.
+| Plugin option | Default | Meaning |
+| --- | ---: | --- |
+| `threshold_tokens` | 500,000 | Ask Claude to make a checkpoint when one main request reaches this many input tokens. Set to `0` for manual edits only. |
+| `history_tokens` | 12,000 | Aim to keep this much conversation history. Choose a value from 5,000 to 20,000. |
 
-Claude receives the instruction on the next normal model request. If the chat is idle, it waits for your next turn. This is a trigger, not a hard limit. The usual tool permissions apply. The plugin sends one instruction per crossing and re-arms after a request drops below the threshold. To change the threshold, set the plugin's `threshold_tokens` option; `0` turns off automatic edits. Manual edits still work.
+Claude receives the request on its next normal step. It can defer or skip it. If Claude has not used a context tool, the plugin can remind it **once** when the turn ends or input grows by another 20% of the threshold. It re-arms at 80% of the threshold (400,000 by default). Restoring a large history does not immediately ask Claude to shorten it again. The plugin never starts a turn or calls a second model.
+
+**The history target is a goal, not a cap on the total prompt.** The model also receives its system prompt, tool definitions and other setup. User instructions, system messages, images, unknown content, current work and unverified exchanges can keep history above target. The plugin estimates the budget from the serialized history and works from oldest to newest.
+
+## Checkpoint and recovery
+
+1. Claude calls `context_outline` with `{"limit":1}` to see the current budget and delivery status.
+2. Claude writes a cumulative summary of finished work, including earlier notes, decisions, constraints, file paths, checks and open work. It previews **one** checkpoint, even during a single long tool loop:
+
+   ```json
+   {"dryRun":true,"operations":[{"checkpoint":"Parser now accepts UTF-8. Length is checked before decoding. Tests passed. Next: check the release notes."}]}
+   ```
+
+3. The preview reports the number of complete steps, tool pairs and old thinking blocks it can retire. Claude checks the result and calls `edit_context` separately with `{"apply":"plan:…"}` using the returned ID. The checkpoint replaces prior edits. Only the previewed steps retire. Each includes the assistant reply and **all** its tool results. The summary stays in the original assistant tool call. The plugin keeps a short assistant marker if needed to preserve message order around user text.
+4. After a successful request, `context_outline.delivery.measurement` shows **before and after input tokens** and their signed difference. This includes new activity and counts uncached input, cache reads and cache writes once. It excludes output. The plugin compares only matching models with both counts available. The `history` section estimates setup and conversation tokens separately when Claude Code provides a local breakdown.
+5. To recover a detail, call `context_outline` with `{"search":"exact text"}`. Pass a hit's `id` and `offset` to `context_read` with `"source":"original"`. The search is literal and case-sensitive. To read the summary itself, use its `checkpoint:…` ID in the working view. To undo, preview `{"dryRun":true,"operations":[{"restore":"all"}]}` and apply the returned plan.
+
+A checkpoint can cover more than 128 rows and uses one edit slot. The summary can contain up to 8,000 characters. If the history is already short or a cut would not help, Claude gets no plan.
 
 ## Tools
 
 | Tool | What Claude can do |
 | --- | --- |
-| `context_outline` | `candidates` lists up to five large, verified tool results from anywhere in the chat, even on a short page. `active` lists accepted edits. `delivery` shows whether the last main request used them, how many it used, and the change in message length. |
-| `context_read` | Read a row, block, or completed call result. Choose `working` or `original`. Use the returned offset for the next 4,000 Unicode characters. |
-| `edit_context` | Preview a batch with `dryRun: true`. Check `activeAfter`, `resultOnly`, `skipped`, and the estimated savings. Apply the exact plan in a separate call. If no targets qualify, the preview returns suggestions instead of a plan. |
+| `context_outline` | Inspect delivery, input counts and the original row index. Search readable originals. `candidates` suggests up to five large results for **individual** folds. |
+| `context_read` | Read a summary, row, block, or completed call result. Choose `working` or `original`. Pass `next` as the next `offset` for pages of 4,000 Unicode characters. |
+| `edit_context` | Preview a checkpoint or a batch of smaller edits. Apply only the returned plan. Undo by ID or restore all. |
 
-Example tool inputs (use actual IDs from the outline):
+### Smaller edits
+
+Example tool inputs (use actual IDs from the outline and preview):
 
 ```json
 {"operations":[{"fold":"call:toolu_example","note":"Parser accepts UTF-8; the byte limit is checked before decoding."}],"dryRun":true}
@@ -46,19 +68,19 @@ Example tool inputs (use actual IDs from the outline):
 - A **range** (`foldRange: {from, to, note}`) uses whole row IDs. It can replace up to 128 complete rows from a finished turn. In a single long turn, or when a range includes protected content or a partial pair, check `resultOnly`. The preview can offer up to five complete results inside those bounds instead. It keeps every call, the rest of the rows and all protected blocks. The results share one range note of up to 8,000 characters.
 - `restore` takes an active edit ID or `"all"`. Restores use the same preview and apply steps. Each result in `resultOnly` can be restored separately. The note stays with the first remaining result. Restore an overlapping edit before replacing it.
 
-After a resume, Claude Code can send a different Bash command than the one in the local session view. The preview compares each target with the last outgoing main request. A mismatched fold is listed under `skipped`; other matching folds can still form a plan. Apply checks that plan again. If a target changes after apply, the whole request goes out unchanged. Claude receives a short delivery update on its next normal step. `context_read` shows a fold in the working view only after a successful provider response. The original stays available throughout.
+After a resume, Claude Code can send a different Bash command than the one in the local session view. The preview compares each target with the last outgoing main request. A checkpoint keeps mismatched exchanges. A mismatched individual fold appears under `skipped`. Apply checks the plan again. If a target changes after apply, the request goes out unchanged. `context_read` shows working edits only after provider acceptance.
 
 ## How this differs from Pi
 
-The design follows Gilad Barnea's MIT-licensed [pi-self-edit-context](https://github.com/giladbarnea/pi-self-edit-context/tree/dbd33a1b4ea9fe2655cf988644589f20278448dc): stable targets, preview before apply, paired tool calls, and reversible edits. Pi can rebuild its own message history. This port uses Claude Code's [mods API](https://code.claude.com/docs/en/plugins/mods/reference) to apply the edits to outbound Messages API requests instead. It does not edit transcript files or call `/compact`.
+The design follows Gilad Barnea's MIT-licensed [pi-self-edit-context](https://github.com/giladbarnea/pi-self-edit-context): stable targets, preview before apply, paired tool calls, and reversible edits. Pi can rebuild its own message history. This port uses Claude Code's [mods API](https://code.claude.com/docs/en/plugins/mods/reference) to apply the edits to outbound Messages API requests instead. It does not edit transcript files or call `/compact`.
 
-- User prompts, system instructions, signed thinking, images, PDFs, and unknown block types are not edit targets. If Claude attaches a reminder to a file read, folding the read keeps the reminder. There is no `dropThinking` operation. Only the main conversation gets the three tools.
+- Only the main conversation gets the tools. Checkpoints retire old thinking with complete steps. The tools never expose thinking text or rewrite signatures. If the host uses adaptive thinking without an explicit binding policy, checkpoint and restore requests with retained signed thinking use the provider's [prefix checks](https://platform.claude.com/docs/en/build-with-claude/preserved-thinking/prefix-checks) to drop invalidated blocks. User text and system messages stay in order. A result with an inline system reminder stays in place; a reminder that Claude Code moved to a system message stays there.
 - Each tool runs after Claude Code's usual `PreToolUse` hooks and permission checks. The plugin does not run shell commands, read files, or send requests to another service.
 - The plugin handles direct Anthropic and Azure Foundry Messages endpoints. Bedrock, Vertex, custom gateways, and hosts that block user mods from seeing model requests are outside this version's scope. Without an eligible request to verify, new folds cannot be previewed or applied. Restoring all edits stays available.
 - The session stores edit IDs, change checks, and the notes you supplied. It does not keep a second copy of the original conversation. Disabling the plugin stops the projection. `/clear` and a new fork start without active edits. A resumed session can use its saved edits while the original targets and the apply call are still present.
 - An edit never splits a tool pair. If a target changes, occurs twice, or disappears after native compaction, the plugin sends the original request. Use `context_outline` to see why, then preview `restore: "all"` to clear stale edits. Details already removed by Claude Code's own compaction cannot be recovered by this plugin.
 - The plugin checks at most 4,096 messages and 16,777,216 characters of uncompressed request JSON. If it cannot check a large request, it sends the original. A successful main step can still report the token threshold and tell Claude to continue without retrying that edit.
-- `estimatedTokensSaved` is a rough estimate from the change in serialized message length. A lower token count does not guarantee a lower bill: edits can invalidate part of the prompt cache. The native context meter and auto-compaction still see the original conversation.
+- `estimatedTokensSaved` uses about four serialized characters per token. Use the provider measurement to check the actual change. A lower token count does not guarantee a lower bill: edits can invalidate the prompt cache. Claude Code keeps its original transcript and its own compaction settings.
 
 ## Check a checkout
 
