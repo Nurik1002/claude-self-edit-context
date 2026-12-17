@@ -6,6 +6,7 @@
     {
       "name": "self-edit-context",
       "source": "./plugins/self-edit-context",
+      "engines": { "claude-code": ">=2.1.348" },
       "description": "Preview, apply, and undo edits to Claude's working context."
     }
   ]

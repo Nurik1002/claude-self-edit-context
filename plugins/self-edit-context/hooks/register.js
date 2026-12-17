@@ -1,4 +1,4 @@
-import { deliveryFor, previousNotice, reportDelivery } from './delivery.js';
+import { deliveryFor, deliveryNotice, previousNotice } from './delivery.js';
 import { project } from './edits.js';
 import { defaultHistoryTokens } from './history.js';
 import { outline, readPage, searchOriginals } from './inspect.js';
@@ -6,11 +6,13 @@ import { matchesRecentExchange } from './main-step.js';
 import { checkOutgoing, outgoingTargets } from './outgoing.js';
 import { candidates, previewPlan } from './preview.js';
 import { editInput, outlineInput, readInput, toolNames } from './schema.js';
-import { checkThreshold, inputTokens } from './threshold.js';
+import { inputTokens, thresholdUpdate } from './threshold.js';
 import { indexMessages } from './transcript.js';
 import { checkpointAnchor, hasReceipt, mainRequest, projectRequest, withBody } from './transport.js';
 
 const ledgerKey = { plugin: 'self-edit-context', key: 'ledger' };
+const noticeKey = { plugin: 'self-edit-context', key: 'deliveryNotice' };
+const thresholdKey = { plugin: 'self-edit-context', key: 'threshold' };
 const unseen = 'no supported main request seen';
 
 async function loadLedger($) {
@@ -78,7 +80,10 @@ async function inspectTool($, event, read, tracker) {
     if (!['working', 'original'].includes(event.source ?? 'working')) throw new Error('Unknown read source.');
     return readPage(view, event.source === 'original' ? [] : active.edits, event.id, event.offset);
   }
-  if (delivery && !delivery.measurement && !observed.usage?.inputTokens) await previousNotice($, observed);
+  if (delivery && !delivery.measurement && !observed.usage?.inputTokens) {
+    const { value } = await $.state.get(noticeKey);
+    previousNotice(observed, value);
+  }
   return {
     transport: observed?.status ?? unseen, verification: observed?.verification, delivery,
     history: await historyMeter($, observed, tracker.target),
@@ -142,10 +147,11 @@ async function editTool($, event, tracker) {
     cache: 'Editing an older message can invalidate the cached prefix from that point.' };
 }
 
-async function toolResult($, event, action, tracker) {
-  if (event.agentId !== undefined) return { deny: 'Context tools are for the main conversation only.' };
+async function toolResult($, event, tracker) {
   try {
-    const result = action === 'edit' ? await editTool($, event, tracker) : await inspectTool($, event, action === 'read', tracker);
+    const result = event.tool === 'mcp__self-edit-context__edit_context'
+      ? await editTool($, event, tracker)
+      : await inspectTool($, event, event.tool === 'mcp__self-edit-context__context_read', tracker);
     return { result: JSON.stringify(result) };
   } catch (error) {
     return { result: JSON.stringify({ error: error.message }) };
@@ -208,6 +214,43 @@ async function send($, event, next, tracker) {
   }
 }
 
+// Only this module handles Claude Code capabilities. The other modules compute
+// the next state and any text to send from ordinary request and session data.
+async function appendNotice($, text) {
+  try {
+    const response = await $.session.append({ message: { type: 'user', content: [{ type: 'text', text }] } });
+    return !response.deny;
+  } catch {
+    return false;
+  }
+}
+
+async function reportDelivery($, request) {
+  if (!request.delivery || await $.session.id() !== request.owner) return;
+  const { value, version } = await $.state.get(noticeKey);
+  const notice = deliveryNotice(request, value);
+  if (!notice) return;
+  const claim = await $.state.set(noticeKey, notice.record, { ifVersion: version, lasts: 'transcript' });
+  if (!claim.isSet) return;
+  if (!await appendNotice($, notice.text)) {
+    await $.state.set(noticeKey, null, { ifVersion: claim.version, lasts: 'transcript' });
+  }
+  return true;
+}
+
+async function checkThreshold($, request, options) {
+  if (!request.usage?.inputTokens || !Number.isSafeInteger(options.threshold) || options.threshold <= 0) return;
+  if (await $.session.id() !== request.owner) return;
+  const { value, version } = await $.state.get(thresholdKey);
+  const update = thresholdUpdate(request, value, options);
+  if (!update) return;
+  const claim = await $.state.set(thresholdKey, update.record, { ifVersion: version, lasts: 'transcript' });
+  // Roll back only our own claim if the host refused the reminder.
+  if (claim.isSet && update.text && !await appendNotice($, update.text)) {
+    await $.state.set(thresholdKey, update.rollback, { ifVersion: claim.version, lasts: 'transcript' });
+  }
+}
+
 export function register(on, options = {}) {
   const threshold = options.threshold_tokens ?? 500000;
   const budget = options.history_tokens;
@@ -222,11 +265,17 @@ export function register(on, options = {}) {
       description: 'For long tasks preview one cumulative checkpoint with dryRun:true, operations:[{"checkpoint":"summary"}]. It replaces earlier edits and retires whole completed steps, including old thinking. Keep decisions, constraints, paths, checks and open work. Check the preview, then apply its plan separately. For small changes use fold with candidates[].fold or foldRange. Restore by active ID or restore:"all".', inputSchema: editInput });
     return next(e);
   });
-  on('tool.offer', { tool: /^mcp__self-edit-context__(context_outline|context_read|edit_context)$/ },
-    ($, e, next) => e.agentId === undefined ? next(e) : { isOffered: false });
-  on('tool.run', { tool: 'mcp__self-edit-context__context_outline' }, ($, e) => toolResult($, e, 'outline', tracker));
-  on('tool.run', { tool: 'mcp__self-edit-context__context_read' }, ($, e) => toolResult($, e, 'read', tracker));
-  on('tool.run', { tool: 'mcp__self-edit-context__edit_context' }, ($, e) => toolResult($, e, 'edit', tracker));
+  on('tool.offer', { tool: ['mcp__self-edit-context__context_outline', 'mcp__self-edit-context__context_read', 'mcp__self-edit-context__edit_context'] }, ($, e, next) => {
+    if (e.agentId !== undefined || next.origin.agentId !== undefined) return { isOffered: false };
+    return next(e);
+  });
+  on('tool.run', { tool: ['mcp__self-edit-context__context_outline', 'mcp__self-edit-context__context_read', 'mcp__self-edit-context__edit_context'] }, ($, e, next) => {
+    if (e.agentId !== undefined || next.origin.agentId !== undefined) return { deny: 'Context tools are for the main conversation only.' };
+    // These registered tools have no implementation in core. Supply their
+    // results only for allowed calls from the main model, after permission.
+    if (next.origin.plugin === 'engine' && toolNames.includes(e.tool)) return toolResult($, e, tracker);
+    return next(e);
+  });
   on('http.fetch', ($, e, next) => send($, e, next, tracker));
   on('turn.step', async function* ($, e, next) {
     const before = tracker.current;

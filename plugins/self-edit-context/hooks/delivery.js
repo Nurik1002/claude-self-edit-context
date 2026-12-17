@@ -1,5 +1,3 @@
-const noticeKey = { plugin: 'self-edit-context', key: 'deliveryNotice' };
-
 // Bind the observation to the accepted plan and its receipt. A restored plan
 // has no edits but still has to reach a request before we report the restore.
 export function deliveryFor(ledger, result) {
@@ -29,41 +27,29 @@ function notice(delivery) {
 
 // A tool can start while the response is still streaming. Give an early
 // outline the same confirmed measurement as the last delivery notice.
-export async function previousNotice($, request) {
+export function previousNotice(request, value) {
   const { owner, delivery } = request;
-  const { value, version } = await $.state.get(noticeKey);
   const { plan, receipt, status } = delivery;
-  if (value?.owner !== owner || value.plan !== plan || value.status !== status) return { reported: false, version };
+  if (value?.owner !== owner || value.plan !== plan || value.status !== status) return false;
   // A 0.2.x notice already announced this outcome. Repeating it would consume
   // the first checkpoint reminder on upgrade. It has no bound token counts.
-  if (value.receipt === undefined) return { reported: true, version };
-  const reported = value.receipt === receipt;
-  if (reported && value.measurement) {
+  if (value.receipt === undefined) return true;
+  if (value.receipt !== receipt) return false;
+  if (value.measurement) {
     delivery.measurement = value.measurement;
     // A streaming apply can save the ledger before its usage arrives. On
     // resume, only this receipt's confirmed notice can fill in that baseline.
     if (value.model) request.baseline ??= { model: value.model, inputTokens: value.measurement.beforeInputTokens };
   }
-  return { reported, version };
+  return true;
 }
 
-export async function reportDelivery($, request) {
+export function deliveryNotice(request, previous) {
+  if (previousNotice(request, previous)) return;
   const { owner, delivery } = request;
-  if (!delivery || await $.session.id() !== owner) return;
-  const { reported, version } = await previousNotice($, request);
-  if (reported) return;
   const { plan, receipt, status } = delivery;
   const measured = measurement(request);
   if (measured) delivery.measurement = measured;
   const record = { owner, plan, receipt, status, ...(measured && { measurement: measured, model: request.usage.model }) };
-  const claim = await $.state.set(noticeKey, record, { ifVersion: version, lasts: 'transcript' });
-  if (!claim.isSet) return;
-  let queued = false;
-  try {
-    const response = await $.session.append({ message: { type: 'user', content: [{ type: 'text', text: notice(delivery) }] } });
-    queued = !response.deny;
-  } finally {
-    if (!queued) await $.state.set(noticeKey, null, { ifVersion: claim.version, lasts: 'transcript' });
-  }
-  return true;
+  return { record, text: notice(delivery) };
 }

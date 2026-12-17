@@ -2,8 +2,7 @@ import { project } from './edits.js';
 import { allowsMain } from './main-step.js';
 import { toolNames } from './schema.js';
 
-// The 4 MiB limit on a mod's own $.http.fetch call is not an indexing
-// budget for the uncompressed body of an engine event. Bound our own parser.
+// Bound the uncompressed request body the engine passes to the hook.
 const maxBodyChars = 16 * 1024 * 1024;
 const endpoint = /^https:\/\/(?:api\.anthropic\.com\/v1\/messages|[a-z0-9-]+\.services\.ai\.azure\.com\/anthropic\/v1\/messages)(?:\?[^#]*)?$/i;
 
@@ -30,13 +29,17 @@ export function mainRequest(event, origin, step) {
 
 export function withBody(event, { body, beta }) {
   const init = { ...event.init, body };
-  // Let the HTTP client compute the length of the new body after compression.
-  if (init.headers) init.headers = Object.fromEntries(Object.entries(init.headers).filter(([name]) => name.toLowerCase() !== 'content-length'));
-  if (beta) {
-    init.headers ??= {};
-    const key = Object.keys(init.headers).find(name => name.toLowerCase() === 'anthropic-beta') ?? 'anthropic-beta';
-    const existing = init.headers[key] ?? '';
-    if (!existing.split(',').some(value => value.trim() === beta)) init.headers[key] = existing ? `${existing},${beta}` : beta;
+  const names = Object.keys(init.headers ?? {});
+  const lengths = names.filter(name => name.toLowerCase() === 'content-length');
+  const key = names.find(name => name.toLowerCase() === 'anthropic-beta') ?? 'anthropic-beta';
+  const existing = beta ? init.headers?.[key] ?? '' : '';
+  const addBeta = beta && !existing.split(',').some(value => value.trim() === beta);
+  // Keep the host's header map unless the client must recompute length or
+  // the existing adaptive-thinking request needs the binding control.
+  if (lengths.length || addBeta) {
+    init.headers = { ...init.headers };
+    for (const name of lengths) delete init.headers[name];
+    if (addBeta) init.headers[key] = existing ? `${existing},${beta}` : beta;
   }
   return { ...event, init };
 }
