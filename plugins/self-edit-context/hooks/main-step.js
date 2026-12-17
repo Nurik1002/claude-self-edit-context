@@ -4,9 +4,11 @@ const otherLoops = new Set(['x-claude-code-agent-id', 'x-claude-code-parent-agen
   'x-claude-code-agent-type', 'x-claude-code-compaction']);
 
 export function allowsMain(headers, owner) {
-  for (const [key, value] of Object.entries(headers ?? {})) {
+  for (const key of Object.keys(headers ?? {})) {
     const name = key.toLowerCase();
     if (otherLoops.has(name)) return false;
+    if (name !== 'x-claude-code-request-class' && name !== 'x-claude-code-session-id') continue;
+    const value = headers[key];
     if (value === '[redacted]') continue;
     if (name === 'x-claude-code-request-class' && value !== 'main') return false;
     if (name === 'x-claude-code-session-id' && value !== owner) return false;

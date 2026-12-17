@@ -37,7 +37,8 @@ export function fixture(options, saved = {}) {
   ];
   let recent = messages;
   register((event, matcher, callback) => {
-    handlers.set(`${event}:${matcher.tool ?? ''}`, callback ?? matcher);
+    const names = Array.isArray(matcher.tool) ? matcher.tool : [matcher.tool ?? ''];
+    for (const name of names) handlers.set(`${event}:${name}`, callback ?? matcher);
   }, options);
   const $ = {
     tool: { register: async tool => { tools.push(tool); } },
@@ -62,9 +63,13 @@ export function fixture(options, saved = {}) {
     assert.equal(tools.length, 3);
     assert.ok(tools.every(tool => tool.isDeferred === false));
   }
+  function runTool(event, next) {
+    assert.ok(!handlers.has(`tool.call:${event.tool}`), 'Do not answer tools ahead of Claude Code permission checks.');
+    return handlers.get(`tool.run:${event.tool}`)($, event, next);
+  }
   async function tool(name, args, id = 'tool-test') {
-    assert.ok(!handlers.has(`tool.call:${prefix}${name}`), 'Do not answer tools ahead of Claude Code permission checks.');
-    const answer = await handlers.get(`tool.run:${prefix}${name}`)($, { tool: prefix + name, tool_use_id: id, ...args });
+    const next = Object.assign(() => assert.fail('Registered tool needs an implementation.'), { origin: { plugin: 'engine' } });
+    const answer = await runTool({ tool: prefix + name, tool_use_id: id, ...args }, next);
     return answer.deny ? answer : JSON.parse(answer.result);
   }
   function record(id, input, content) {
@@ -109,6 +114,6 @@ export function fixture(options, saved = {}) {
     next.changeSession(owner);
     return next;
   }
-  return { start, resume, send, step, tool, record, receipt, messages, reminders, recent: rows => { recent = rows; }, setAppend: fn => { append = fn; },
+  return { start, resume, send, step, tool, runTool, record, receipt, messages, reminders, recent: rows => { recent = rows; }, setAppend: fn => { append = fn; },
     changeSession: id => { owner = id; }, loseState: () => { readable = false; } };
 }

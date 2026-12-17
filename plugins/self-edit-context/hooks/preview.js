@@ -13,11 +13,11 @@ function verified(view, targets) {
   if (!targets) return choices;
   for (const [id, result] of view.results) {
     const call = view.calls.get(id);
-    const key = `call:${id}`;
-    if (!call || !result || !targets.folds.has(key) || toolNames.includes(call.block.name)) continue;
+    const foldId = `call:${id}`;
+    if (!call || !result || !targets.folds.has(foldId) || toolNames.includes(call.block.name)) continue;
     try {
-      const { edit, chars } = foldTarget(view, key);
-      if (chars <= `[folded ${key}] `.length || !matchesOutgoing(targets, edit)) continue;
+      const { edit, chars } = foldTarget(view, foldId);
+      if (chars <= `[folded ${foldId}] `.length || !matchesOutgoing(targets, edit)) continue;
       choices.push({ edit, chars, tool: call.block.name, start: call.row, end: result.row });
     } catch {
       // A protected, incomplete or ambiguous local pair is never a candidate.

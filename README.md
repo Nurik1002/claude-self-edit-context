@@ -4,14 +4,15 @@ Claude can replace hundreds of finished steps with one **checkpoint**, a short s
 
 ## Install
 
-Requires **Claude Code 2.1.348 or later**, with mods enabled. To install the implementation from its review branch:
+Requires **Claude Code 2.1.348 or later**, with mods enabled. Install from the public GitHub marketplace:
 
 ```sh
-claude plugin marketplace add 'Nurik1002/claude-self-edit-context#feature/reversible-context-edits'
-claude plugin install self-edit-context@nurik-context-tools
+claude plugin install self-edit-context --marketplace Nurik1002/claude-self-edit-context
 ```
 
-After the branch is merged, new installs can omit `#feature/reversible-context-edits`. Start a new chat. For a single session from a checkout, use `claude --plugin-dir ./plugins/self-edit-context`. No API key, server, extra runtime, or package install is needed for the plugin.
+Start a new chat. The plugin uses Claude Code's existing model connection. For a single session from a checkout, use `claude --plugin-dir ./plugins/self-edit-context`.
+
+See [releases](https://github.com/Nurik1002/claude-self-edit-context/releases) for tagged versions and [what the hooks do](plugins/self-edit-context/README.md) for permissions, request changes, and stored data.
 
 In a long task, try: **“Checkpoint the finished work now. Keep the decisions and open questions. Check the actual input count after applying it.”** To undo it, ask Claude to **“Restore all context edits.”**
 
