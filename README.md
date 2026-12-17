@@ -22,7 +22,9 @@ In a long task, try: **“Checkpoint the finished work now. Keep the decisions a
 | `threshold_tokens` | 500,000 | Ask Claude to make a checkpoint when one main request reaches this many input tokens. Set to `0` for manual edits only. |
 | `history_tokens` | 12,000 | Aim to keep this much conversation history. Choose a value from 5,000 to 20,000. |
 
-Claude receives the request on its next normal step. It can defer or skip it. If Claude has not used a context tool, the plugin can remind it **once** when the turn ends or input grows by another 20% of the threshold. It re-arms at 80% of the threshold (400,000 by default). Restoring a large history does not immediately ask Claude to shorten it again. The plugin never starts a turn or calls a second model.
+Claude receives the request on its next normal step. It can defer or skip it. If Claude has not used a context tool, the plugin can remind it **once** when the turn ends or input grows by another 20% of the threshold. The plugin never starts a turn or calls a second model.
+
+The next cycle normally starts after input falls to 80% of the threshold (400,000 by default). A confirmed edit can also qualify once, even after a resume. For example, if input drops from 630,000 to 430,000, Claude gets a new reminder when it reaches 500,000 again. If the edit saves less than 20% of the threshold or leaves input at or above it, the plugin waits for 100,000 more tokens of growth at the default settings. Restoring a large history does not immediately ask Claude to shorten it again.
 
 **The history target is a goal, not a cap on the total prompt.** The model also receives its system prompt, tool definitions and other setup. User instructions, system messages, images, unknown content, current work and unverified exchanges can keep history above target. The plugin works from oldest to newest.
 
@@ -65,7 +67,7 @@ Example tool inputs (use actual IDs from the outline and preview):
 {"operations":[{"restore":"call:toolu_example"}],"dryRun":true}
 ```
 
-- A **fold** shortens a completed text result and keeps the tool call. Copy `candidates[].fold` into `fold`. A unique tool call or result block ID (`row:…/bN`) also resolves to its `call:` ID. Check that the work is done before choosing a result. A single note can use up to 2,000 characters.
+- A **fold** shortens a completed text result and keeps the tool call. Copy `candidates[].fold` into `fold`. A unique tool call or result block ID (`row:…/bN`) also resolves to its `call:` ID. Check that the work is done before choosing a result. `candidates[].maxNoteChars` gives the 2,000-character limit. If `skipped[].reason` says the note is too long, shorten it and preview the same ID again.
 - A **replacement** (`id`, `replacement`) edits an old assistant text block; `null` removes it.
 - A **range** (`foldRange: {from, to, note}`) uses whole row IDs. It can replace up to 128 complete rows from a finished turn. In a single long turn, or when a range includes protected content or a partial pair, check `resultOnly`. The preview can offer up to five complete results inside those bounds instead. It keeps every call, the rest of the rows and all protected blocks. The results share one range note of up to 8,000 characters.
 - `restore` takes an active edit ID or `"all"`. Restores use the same preview and apply steps. Each result in `resultOnly` can be restored separately. The note stays with the first remaining result. Restore an overlapping edit before replacing it.

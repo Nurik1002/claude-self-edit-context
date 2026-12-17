@@ -1,4 +1,5 @@
-import { compilePlan, foldLabel, foldTarget, fromOperation, maxEdits, maxOperations, maxRangeNoteChars, validNote } from './edits.js';
+import { checkedNote, compilePlan, foldLabel, foldTarget, fromOperation, maxEdits, maxNoteChars,
+  maxOperations, maxRangeNoteChars, validNote } from './edits.js';
 import { chooseHistory, historySteps } from './history.js';
 import { checkOutgoing, matchesOutgoing, pairSources } from './outgoing.js';
 import { toolNames } from './schema.js';
@@ -36,7 +37,7 @@ export function candidates(view, edits, targets) {
   const available = Math.min(shortlist, maxEdits - edits.length);
   if (available <= 0) return [];
   return remaining(verified(view, targets), edits).slice(0, available)
-    .map(c => ({ fold: c.edit.id, tool: c.tool, row: c.end.index, chars: c.chars }));
+    .map(c => ({ fold: c.edit.id, tool: c.tool, row: c.end.index, chars: c.chars, maxNoteChars }));
 }
 
 // A worker may never get a second human prompt. A whole-row collapse would
@@ -62,10 +63,8 @@ function withinRange(view, range, choices, budget) {
 function checkpointPlan(view, active, operations, options) {
   const { targets, callId, target } = options;
   if (!targets) throw new Error('No supported main Messages API request is available to verify these edits.');
-  const note = operations[0]?.checkpoint;
-  if (operations.length !== 1 || !validNote(note, maxRangeNoteChars)) {
-    throw new Error(`Use a checkpoint alone with a cumulative summary of 1–${maxRangeNoteChars} characters and no system reminder.`);
-  }
+  if (operations.length !== 1) throw new Error('Use a checkpoint alone with one cumulative summary.');
+  const note = checkedNote(operations[0]?.checkpoint, maxRangeNoteChars);
   const local = historySteps(view, pairSources(view));
   const history = chooseHistory(local, targets.history, { note, target });
   if (!history) return { savedChars: 0, status: 'Within the history budget or no verified older steps. Continue without another checkpoint.' };
@@ -108,8 +107,11 @@ export function previewPlan(view, active, operations, targets, options = {}) {
     }
   });
   if (skipped.length === operations.length) {
-    return { skipped, candidates: candidates(view, active, targets), savedChars: 0,
-      status: 'No eligible targets. Use a suggested fold ID with a note, or continue without editing.' };
+    const suggestions = candidates(view, active, targets);
+    const status = suggestions.length
+      ? 'No edits selected. Check skipped[].reason and candidates[].maxNoteChars before trying again.'
+      : 'No edits selected and no verified folds to suggest. Continue without editing.';
+    return { skipped, candidates: suggestions, savedChars: 0, status };
   }
   checkOutgoing(targets, edits);
   return { edits, skipped, resultOnly };

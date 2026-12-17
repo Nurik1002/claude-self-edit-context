@@ -10,7 +10,10 @@ export function validNote(text, limit) {
   return typeof text === 'string' && !!text.trim() && text.length <= limit && !hasReminder(text);
 }
 
-function note(text, limit = maxNoteChars) {
+export function checkedNote(text, limit = maxNoteChars) {
+  if (typeof text === 'string' && text.length > limit) {
+    throw new Error(`Note has ${text.length} characters. Shorten it to ${limit} or fewer.`);
+  }
   if (!validNote(text, limit)) {
     throw new Error(`Use a non-empty note of at most ${limit} characters without a system reminder.`);
   }
@@ -65,9 +68,9 @@ export function foldTarget(view, source) {
 // one carries the shared note, so no surviving fold points at a missing summary.
 export function foldLabel(edit, edits) {
   const label = `[folded ${edit.id}] `;
-  if (!edit.group) return label + note(edit.note);
+  if (!edit.group) return label + checkedNote(edit.note);
   const first = edits.find(item => item.group === edit.group);
-  return label + (first === edit ? `Range summary: ${note(edit.note, maxRangeNoteChars)}` : `Range summary on ${first.id}.`);
+  return label + (first === edit ? `Range summary: ${checkedNote(edit.note, maxRangeNoteChars)}` : `Range summary on ${first.id}.`);
 }
 
 function restore(edits, id) {
@@ -94,17 +97,17 @@ function textTarget(view, id) {
 
 export function fromOperation(view, op) {
   if ('fold' in op) {
-    return { ...foldTarget(view, op.fold).edit, note: note(op.note) };
+    return { ...foldTarget(view, op.fold).edit, note: checkedNote(op.note) };
   }
   if ('foldRange' in op) {
     const { from, to, note: summary } = op.foldRange;
-    note(summary, maxRangeNoteChars);
+    checkedNote(summary, maxRangeNoteChars);
     const rows = closedRange(view, from, to).map(row => row.id);
     return { kind: 'range', id: from, rows, note: summary };
   }
   if ('id' in op && 'replacement' in op) {
     textTarget(view, op.id);
-    return { kind: 'replace', id: op.id, text: op.replacement === null ? null : note(op.replacement) };
+    return { kind: 'replace', id: op.id, text: op.replacement === null ? null : checkedNote(op.replacement) };
   }
   throw new Error('Unknown edit. Use fold, foldRange, id/replacement, or restore.');
 }
@@ -150,7 +153,7 @@ export function project(view, edits, surface = 'local') {
       replacements.set(key, { ...result.block, content: folded.content });
     } else if (edit.kind === 'replace') {
       const { row, position, block } = textTarget(view, edit.id);
-      replacements.set(claim(row, position), edit.text === null ? null : { ...block, text: note(edit.text) });
+      replacements.set(claim(row, position), edit.text === null ? null : { ...block, text: checkedNote(edit.text) });
     } else if (edit.kind === 'range') {
       const rows = closedRange(view, edit.id, edit.rows.at(-1));
       if (rows.length !== edit.rows.length || rows.some((row, i) => row.id !== edit.rows[i])) {
@@ -159,7 +162,7 @@ export function project(view, edits, surface = 'local') {
       for (const row of rows) {
         row.blocks.forEach((block, i) => replacements.set(claim(row, i), null));
       }
-      const summary = note(edit.note, maxRangeNoteChars);
+      const summary = checkedNote(edit.note, maxRangeNoteChars);
       replacements.set(`${rows[0].index}/0`, { type: 'text', text: `[folded range ${edit.id}] ${summary}` });
     } else throw new Error('Unknown saved edit.');
   }

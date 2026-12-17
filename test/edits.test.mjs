@@ -76,6 +76,23 @@ test('a unique tool block can name its exact pair; other blocks and ambiguous ro
   assert.throws(() => run(indexMessages(messages), [{ fold: `${view.rows[2].id}/b0`, note: 'Duplicate.' }]), /ambiguous/);
 });
 
+test('an oversized note leaves its verified result available for a retry at the advertised limit', () => {
+  const view = indexMessages(history());
+  const targets = outgoingTargets(view);
+  const first = candidates(view, [], targets)[0];
+  const note = 'x'.repeat(2100);
+  const failed = previewPlan(view, [], [{ fold: first.fold, note }], targets);
+  assert.equal(failed.edits, undefined);
+  assert.deepEqual(failed.candidates, [first]);
+  const [retry] = failed.candidates;
+  assert.equal(retry.maxNoteChars, 2000);
+  assert.match(failed.skipped[0].reason, /2100/);
+  const shorter = note.slice(0, retry.maxNoteChars);
+  const result = previewPlan(view, [], [{ fold: retry.fold, note: shorter }], targets);
+  assert.equal(result.edits[0].note, shorter);
+  assert.equal(result.edits[0].id, first.fold);
+});
+
 test('a nearly full chat suggests only usable folds and keeps the last slot in a larger batch', () => {
   const ids = Array.from({ length: 100 }, (_, i) => `file-${i}`);
   const view = indexMessages([row('user', text('Check the files.')),
