@@ -5,6 +5,7 @@ export const maxOperations = 24;
 export const maxEdits = 96;
 export const maxNoteChars = 2000;
 export const maxRangeNoteChars = 8000;
+export const maxCheckpointChars = 12000;
 
 export function validNote(text, limit) {
   return typeof text === 'string' && !!text.trim() && text.length <= limit && !hasReminder(text);

@@ -6,7 +6,7 @@ import { matchesRecentExchange } from './main-step.js';
 import { checkOutgoing, outgoingTargets } from './outgoing.js';
 import { candidates, previewPlan } from './preview.js';
 import { editInput, outlineInput, readInput, toolNames } from './schema.js';
-import { inputTokens, thresholdUpdate } from './threshold.js';
+import { stepInput, thresholdUpdate } from './threshold.js';
 import { indexMessages } from './transcript.js';
 import { checkpointAnchor, hasReceipt, mainRequest, projectRequest, withBody } from './transport.js';
 
@@ -14,6 +14,7 @@ const ledgerKey = { plugin: 'self-edit-context', key: 'ledger' };
 const noticeKey = { plugin: 'self-edit-context', key: 'deliveryNotice' };
 const thresholdKey = { plugin: 'self-edit-context', key: 'threshold' };
 const unseen = 'no supported main request seen';
+const continued = 'Thread continuation: edits deferred until the next verified full request. Continue the task.';
 
 async function loadLedger($) {
   const owner = await $.session.id();
@@ -50,6 +51,7 @@ async function historyMeter($, request, targetTokens) {
   const reading = { targetTokens, inputTokens: request?.usage?.inputTokens };
   if (!request?.accepted) return reading;
   reading.images = request.targets?.history.images;
+  if (request.unmeasured) return { ...reading, source: 'Final model pass input unavailable.' };
   try {
     // The summary breakdown is local. Never issue token-count requests.
     const usage = await $.session.usage({ breakdown: 'summary' });
@@ -87,18 +89,28 @@ async function inspectTool($, event, read, tracker) {
   return {
     transport: observed?.status ?? unseen, verification: observed?.verification, delivery,
     history: await historyMeter($, observed, tracker.target),
-    warning: active.warning, active: ledger.edits.map(edit => edit.id), pending: ledger.pending?.id ?? null,
+    warning: observed?.continuation ? continued : active.warning, active: ledger.edits.map(edit => edit.id), pending: ledger.pending?.id ?? null,
     candidates: candidates(view, ledger.edits, observed?.targets),
     ...outline(view, active.edits, event.start, event.limit),
   };
+}
+
+async function checkpointDirectory($) {
+  try {
+    const [root, cwd] = await Promise.all([$.session.root(), $.session.cwd()]);
+    if (root === cwd) return root;
+  } catch {
+    // No host directory proof: only exact Bash inputs can match.
+  }
 }
 
 async function editTool($, event, tracker) {
   const { ledger, version } = await loadLedger($);
   const callId = event.tool_use_id;
   if (typeof callId !== 'string' || !callId) throw new Error('Missing engine tool call ID.');
-  const view = indexMessages(await $.session.messages({ as: 'api' }));
   const observed = tracker.current?.owner === ledger.owner ? tracker.current : undefined;
+  if (observed?.continuation) return { deferred: true, status: continued };
+  const view = indexMessages(await $.session.messages({ as: 'api' }));
   if (event.apply !== undefined) {
     if (event.operations !== undefined || event.dryRun !== undefined) throw new Error('Apply takes only the plan ID.');
     if (typeof event.apply !== 'string') throw new Error('Expected a plan ID.');
@@ -123,7 +135,8 @@ async function editTool($, event, tracker) {
     return { status: retry ? 'already accepted' : 'accepted for the next matching request', active: edits.map(edit => edit.id) };
   }
   if (event.dryRun !== true) throw new Error('Preview with dryRun:true and operations, then apply the returned plan ID.');
-  const preview = previewPlan(view, ledger.edits, event.operations, observed?.targets, { callId, target: tracker.target });
+  const directory = event.operations?.[0]?.checkpoint !== undefined ? await checkpointDirectory($) : undefined;
+  const preview = previewPlan(view, ledger.edits, event.operations, observed?.targets, { callId, directory, target: tracker.target });
   if (!preview.edits) {
     if (ledger.pending) await saveLedger($, version, { ...ledger, pending: null });
     return preview;
@@ -175,6 +188,18 @@ async function send($, event, next, tracker) {
   const step = steps.length === 1 ? steps[0] : undefined;
   const request = mainRequest(event, next.origin.plugin, step);
   if (!request) return next(event);
+  if (request.continuation) {
+    // The server owns the prefix. Drop any prior targets before the engine
+    // can start a tool, and leave both the body and the receipt untouched.
+    const current = { owner: step.owner, continuation: true, status: continued, usage: { model: step.model } };
+    tracker.sequence++;
+    tracker.current = current;
+    const response = await next(event);
+    const status = response?.value?.status;
+    current.accepted = status >= 200 && status < 300;
+    if (current.accepted) step.answered = true;
+    return response;
+  }
   const matched = request.retry && await retryView($, request.body.messages, tracker.steps, step);
   if (request.retry && !matched) return next(event);
   const sequence = ++tracker.sequence;
@@ -207,6 +232,7 @@ async function send($, event, next, tracker) {
       const applied = tracker.applied;
       const sameApply = ledger && applied?.owner === ledger.owner && applied.receipt === ledger.receipt;
       tracker.current = { owner: ledger?.owner, accepted, targets: accepted ? targets : undefined,
+        transient: !status || status === 429 || status >= 500,
         verification: matched ? 'recent main exchange' : undefined,
         usage: { model: request.body?.model }, baseline: ledger?.baseline ?? (sameApply ? applied.usage : null),
         status: result.status, delivery: ledger && deliveryFor(ledger, result) };
@@ -231,9 +257,9 @@ async function reportDelivery($, request) {
   const notice = deliveryNotice(request, value);
   if (!notice) return;
   const claim = await $.state.set(noticeKey, notice.record, { ifVersion: version, lasts: 'transcript' });
-  if (!claim.isSet) return;
+  if (!claim.isSet || !notice.text) return;
   if (!await appendNotice($, notice.text)) {
-    await $.state.set(noticeKey, null, { ifVersion: claim.version, lasts: 'transcript' });
+    await $.state.set(noticeKey, { ...notice.record, pending: true }, { ifVersion: claim.version, lasts: 'transcript' });
   }
   return true;
 }
@@ -298,17 +324,19 @@ export function register(on, options = {}) {
         tracker.current = { owner: ledger.owner, status: unseen, delivery: deliveryFor(ledger, { status: unseen }) };
       } else if (tracker.current?.accepted) {
         const current = tracker.current;
-        const tokens = inputTokens(result.usage);
+        const tokens = stepInput(result);
         if (tokens) {
           current.usage.inputTokens = tokens;
           current.usage.model ??= result.usage.model ?? null;
-        }
+        } else current.unmeasured = true;
       }
       const current = tracker.current;
       const reported = await reportDelivery($, current);
       if (current.accepted) {
         const handled = reported || result.toolUses?.some(call => toolNames.includes(call.name));
-        await checkThreshold($, current, { threshold, target, handled, stopReason: result.stopReason });
+        const attempted = result.toolUses?.some(call => call.name === toolNames[2]
+          && (call.input?.apply || call.input?.operations?.some?.(op => op?.checkpoint !== undefined)));
+        await checkThreshold($, current, { threshold, target, handled, attempted, reported, stopReason: result.stopReason });
       }
     } catch {
       // Optional self-editing must never interrupt the user's model response.

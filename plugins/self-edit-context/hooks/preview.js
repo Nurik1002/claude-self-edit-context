@@ -1,4 +1,4 @@
-import { checkedNote, compilePlan, foldLabel, foldTarget, fromOperation, maxEdits, maxNoteChars,
+import { checkedNote, compilePlan, foldLabel, foldTarget, fromOperation, maxCheckpointChars, maxEdits, maxNoteChars,
   maxOperations, maxRangeNoteChars, validNote } from './edits.js';
 import { chooseHistory, historySteps } from './history.js';
 import { checkOutgoing, matchesOutgoing, pairSources } from './outgoing.js';
@@ -64,8 +64,8 @@ function checkpointPlan(view, active, operations, options) {
   const { targets, callId, target } = options;
   if (!targets) throw new Error('No supported main Messages API request is available to verify these edits.');
   if (operations.length !== 1) throw new Error('Use a checkpoint alone with one cumulative summary.');
-  const note = checkedNote(operations[0]?.checkpoint, maxRangeNoteChars);
-  const local = historySteps(view, pairSources(view));
+  const note = checkedNote(operations[0]?.checkpoint, maxCheckpointChars);
+  const local = historySteps(view, pairSources(view, { directory: options.directory }));
   const history = chooseHistory(local, targets.history, { note, target });
   if (!history) return { savedChars: 0, status: 'Within the history budget or no verified older steps. Continue without another checkpoint.' };
   const id = `checkpoint:${callId}`;

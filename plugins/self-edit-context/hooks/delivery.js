@@ -30,26 +30,34 @@ function notice(delivery) {
 export function previousNotice(request, value) {
   const { owner, delivery } = request;
   const { plan, receipt, status } = delivery;
-  if (value?.owner !== owner || value.plan !== plan || value.status !== status) return false;
+  if (value?.owner !== owner || value.plan !== plan) return false;
   // A 0.2.x notice already announced this outcome. Repeating it would consume
   // the first checkpoint reminder on upgrade. It has no bound token counts.
-  if (value.receipt === undefined) return true;
+  if (value.receipt === undefined) return value.status === status;
   if (value.receipt !== receipt) return false;
-  if (value.measurement) {
+  if (status !== 'not sent' && value.measurement) {
     delivery.measurement = value.measurement;
     // A streaming apply can save the ledger before its usage arrives. On
     // resume, only this receipt's confirmed notice can fill in that baseline.
     if (value.model) request.baseline ??= { model: value.model, inputTokens: value.measurement.beforeInputTokens };
   }
-  return true;
+  return value.status === status && !value.pending;
 }
 
 export function deliveryNotice(request, previous) {
   if (previousNotice(request, previous)) return;
   const { owner, delivery } = request;
   const { plan, receipt, status } = delivery;
-  const measured = measurement(request);
-  if (measured) delivery.measurement = measured;
-  const record = { owner, plan, receipt, status, ...(measured && { measurement: measured, model: request.usage.model }) };
+  const confirmed = previous?.owner === owner && previous.plan === plan && previous.receipt === receipt
+    && (previous.confirmed || previous.status === 'sent' || previous.status === 'restored');
+  // A rate limit or interrupted response says nothing about a prior delivery.
+  if (confirmed && request.transient) return;
+  const success = status !== 'not sent';
+  const measured = confirmed ? previous.measurement : measurement(request);
+  if (success && measured) delivery.measurement = measured;
+  const record = { owner, plan, receipt, status, confirmed: !!confirmed || success,
+    ...(measured && { measurement: measured, model: confirmed ? previous.model : request.usage.model }) };
+  // A repaired source restores the existing receipt. It is not a new edit.
+  if (confirmed && success && previous.status === 'not sent') return { record };
   return { record, text: notice(delivery) };
 }
