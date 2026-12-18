@@ -1,6 +1,6 @@
 {
   "name": "self-edit-context",
-  "version": "0.3.4",
+  "version": "0.3.5",
   "description": "Let Claude summarize finished work, measure the next request, and recover originals without changing the transcript.",
   "author": { "name": "Nurik1002" },
   "homepage": "https://github.com/Nurik1002/claude-self-edit-context",

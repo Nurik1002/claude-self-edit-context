@@ -24,6 +24,8 @@ export function fixture(options, saved = {}) {
   let owner = 'main-session';
   const stored = new Map(Object.entries(saved).map(([key, value]) => [key, { version: 1, value }]));
   let readable = true;
+  let directories = {};
+  let context = {};
   const reminders = [];
   let append = async message => { reminders.push(message); return { uuid: `note-${reminders.length}` }; };
   const tools = [];
@@ -43,6 +45,7 @@ export function fixture(options, saved = {}) {
   const $ = {
     tool: { register: async tool => { tools.push(tool); } },
     session: { id: async () => owner, messages: async ({ last }) => last ? recent.slice(-last).map(summary) : messages,
+      root: async () => directories.root, cwd: async () => directories.cwd, usage: async () => ({ context }),
       append: ({ message }) => append(message) },
     state: {
       get: async ({ key }) => {
@@ -90,8 +93,8 @@ export function fixture(options, saved = {}) {
     assert.equal(await handlers.get('http.fetch:')($, original, next), response);
     return { original, sent };
   }
-  async function step(usage, { agentId, model = 'claude', stepOrigin = 'engine', stopReason = 'tool_use', toolUses = [], duringStream, ...request } = {}) {
-    const response = { usage, stopReason, toolUses };
+  async function step(usage, { agentId, model = 'claude', stepOrigin = 'engine', stopReason = 'tool_use', toolUses = [], serverToolUses, duringStream, ...request } = {}) {
+    const response = { usage, stopReason, toolUses, serverToolUses };
     let exchange;
     async function* next() {
       exchange = await send(request);
@@ -112,8 +115,10 @@ export function fixture(options, saved = {}) {
     const next = fixture(options, saved);
     next.messages.splice(0, next.messages.length, ...structuredClone(messages));
     next.changeSession(owner);
+    next.setDirectories(directories);
     return next;
   }
   return { start, resume, send, step, tool, runTool, record, receipt, messages, reminders, recent: rows => { recent = rows; }, setAppend: fn => { append = fn; },
+    setDirectories: value => { directories = value; }, setContext: value => { context = value; },
     changeSession: id => { owner = id; }, loseState: () => { readable = false; } };
 }

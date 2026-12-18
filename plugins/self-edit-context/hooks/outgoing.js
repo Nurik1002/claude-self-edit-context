@@ -1,9 +1,24 @@
 import { historyIndex, matchesHistory } from './history.js';
 import { foldResult, foldWitness } from './transcript.js';
 
+// Build a second exact candidate from the local call. Never strip a prefix
+// from a received command. Only a plain absolute host directory is eligible.
+function renderedCall(block, directory) {
+  const { input, name } = block;
+  if (name === 'Edit' && input?.replace_all === false && typeof input.file_path === 'string'
+    && typeof input.old_string === 'string' && typeof input.new_string === 'string') {
+    const { replace_all, ...rest } = input;
+    return { ...block, input: rest };
+  }
+  if (name !== 'Bash' || typeof input?.command !== 'string' || !input.command) return;
+  if (typeof directory !== 'string' || !directory.startsWith('/') || /[^A-Za-z0-9_./-]/.test(directory)) return;
+  if (directory.slice(1).split('/').some(part => !part || part === '.' || part === '..')) return;
+  return { ...block, input: { ...input, command: `cd ${directory} && ${input.command}` } };
+}
+
 // Keep only positions and fingerprints between requests. The session view and
 // the provider can render the same call differently, particularly after resume.
-export function pairSources(view) {
+export function pairSources(view, checkpoint) {
   const folds = new Map();
   for (const [id, result] of view.results) {
     const call = view.calls.get(id);
@@ -12,7 +27,10 @@ export function pairSources(view) {
       const { prefix, attachedReminder } = foldResult(result.block);
       const exact = foldWitness(call, result, prefix);
       const trimmed = prefix.trimEnd();
-      folds.set(`call:${id}`, { exact, trimmed: trimmed === prefix ? exact : foldWitness(call, result, trimmed), attached: attachedReminder });
+      const pair = { exact, trimmed: trimmed === prefix ? exact : foldWitness(call, result, trimmed), attached: attachedReminder };
+      const block = checkpoint && renderedCall(call.block, checkpoint.directory);
+      if (block) pair.rendered = foldWitness({ block }, result, attachedReminder ? trimmed : prefix);
+      folds.set(`call:${id}`, pair);
     } catch {
       // A protected result is not a fold target.
     }

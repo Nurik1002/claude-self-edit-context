@@ -56,7 +56,11 @@ function uniqueSteps(steps) {
 function samePair(local, sent) {
   // A reminder promoted to its own system message survives in place. Never
   // remove a wire result that still contains a reminder or any opaque media.
-  return !sent.attached && (local.exact === sent.exact || local.attached && local.trimmed === sent.trimmed);
+  if (sent.attached) return false;
+  if (local.exact === sent.exact || local.attached && local.trimmed === sent.trimmed) return true;
+  // This comparison selects a whole step only. Both original row stamps are
+  // still required, separately, on apply and on every subsequent projection.
+  return !!local.rendered && local.rendered === (local.attached ? sent.trimmed : sent.exact);
 }
 
 function selection(steps) {

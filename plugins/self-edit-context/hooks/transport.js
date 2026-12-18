@@ -15,12 +15,19 @@ export function mainRequest(event, origin, step) {
   if (raw.length > maxBodyChars) return { unavailable: 'Request exceeds the self-edit size limit.' };
   try {
     const body = JSON.parse(raw);
-    if (!Array.isArray(body?.messages) || !Array.isArray(body.tools)) return null;
+    if (!Array.isArray(body?.messages)) return null;
+    const live = step?.owner && !step.answered && step.model && body.model === step.model && body.stream === true;
+    // A continuation can only append. Even a full-looking list of messages
+    // and tools is insufficient proof of what the server already holds.
+    if (body.thread?.type === 'continue' || body.thread?.previous_message_id) {
+      return live ? { body, continuation: true } : null;
+    }
+    if (!Array.isArray(body.tools)) return null;
     const tools = new Set(body.tools.map(tool => tool.name));
     if (toolNames.every(name => tools.has(name))) return { body };
     // After an SDK retry the engine can revert to its startup tool list.
     // Only a live, matching main step can request the second identity check.
-    if (!step?.owner || step.answered || !step.model || body.model !== step.model || body.stream !== true || !tools.size) return null;
+    if (!live || !tools.size) return null;
     return { body, retry: true };
   } catch {
     return null;
